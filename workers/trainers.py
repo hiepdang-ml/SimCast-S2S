@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.nn as nn
@@ -145,7 +145,7 @@ class _AbstractTrainer(ABC):
         """
         Baseline models only need to output: mae
         VAE models output: kl_divergence, reconstruction_loss, negative_elbo, reconstruction_mae
-        Diffusion models output: velocity_loss, velocity_mae
+        Diffusion models output: velocity_loss, velocity_mae, temporal_loss
         """
         pass
 
@@ -461,6 +461,7 @@ class DiffusionTrainer(RequireVAEEncoders, _AbstractTrainer):
         train_dataset: CESM2 | ERA5, val_dataset: CESM2 | ERA5,
         train_batch_size: int, val_batch_size: int,
         local_rank: int,
+        temporal_loss_weight: float = 0.0,
     ) -> None:
         super().__init__(
             net=denoiser, lr=lr, train_dataset=train_dataset, val_dataset=val_dataset,
@@ -469,6 +470,7 @@ class DiffusionTrainer(RequireVAEEncoders, _AbstractTrainer):
         )
         self.denoiser: Denoiser = denoiser
         self.loss_function = DiffusionLoss()
+        self.temporal_loss_weight = temporal_loss_weight
 
         # NOTE: no need to wrap VAEEncoder(s) with DDP because no backprop
         # Freeze wind_encoder
@@ -533,6 +535,7 @@ class DiffusionTrainer(RequireVAEEncoders, _AbstractTrainer):
         for name in (
             "velocity_loss",
             "velocity_mae",
+            "temporal_loss",
             "zero_velocity_loss",
             "zero_velocity_mae",
         ):
@@ -602,6 +605,7 @@ class DiffusionTrainer(RequireVAEEncoders, _AbstractTrainer):
         return {
             f"{metric_prefix}velocity_loss": velocity_loss.item(),
             f"{metric_prefix}velocity_mae": velocity_mae.item(),
+            f"{metric_prefix}temporal_loss": reduced_scalars["temporal_loss"].item(),
             f"{metric_prefix}zero_velocity_loss": zero_velocity_loss.item(),
             f"{metric_prefix}zero_velocity_mae": zero_velocity_mae.item(),
             f"{metric_prefix}velocity_loss_skill": velocity_loss_skill.item(),
@@ -628,6 +632,7 @@ class DiffusionTrainer(RequireVAEEncoders, _AbstractTrainer):
             (
                 velocity_loss,
                 velocity_mae,
+                temporal_loss,
                 zero_velocity_loss,
                 zero_velocity_mae,
                 target_latent_count,
@@ -637,6 +642,7 @@ class DiffusionTrainer(RequireVAEEncoders, _AbstractTrainer):
             val_metrics.add(
                 velocity_loss=velocity_loss,
                 velocity_mae=velocity_mae,
+                temporal_loss=temporal_loss,
                 zero_velocity_loss=zero_velocity_loss,
                 zero_velocity_mae=zero_velocity_mae,
                 target_latent_count=target_latent_count,
@@ -666,6 +672,7 @@ class DiffusionTrainer(RequireVAEEncoders, _AbstractTrainer):
         (
             velocity_loss,
             velocity_mae,
+            temporal_loss,
             zero_velocity_loss,
             zero_velocity_mae,
             target_latent_count,
@@ -677,11 +684,13 @@ class DiffusionTrainer(RequireVAEEncoders, _AbstractTrainer):
             target_days=output_yearday_indices,
         )
         # Back propagation
-        velocity_loss.backward()
+        training_loss = velocity_loss + self.temporal_loss_weight * temporal_loss
+        training_loss.backward()
         self.optimizer.step()
         self._train_metrics.add(
             velocity_loss=velocity_loss.detach(),
             velocity_mae=velocity_mae.detach(),
+            temporal_loss=temporal_loss.detach(),
             zero_velocity_loss=zero_velocity_loss.detach(),
             zero_velocity_mae=zero_velocity_mae.detach(),
             target_latent_count=target_latent_count,
@@ -737,6 +746,15 @@ class DiffusionTrainer(RequireVAEEncoders, _AbstractTrainer):
         velocity_loss, velocity_mae = self.loss_function(
             velocity_hat=predicted_velocity, velocity_true=true_velocity,
         )
+        temporal_loss = cast(torch.Tensor, velocity_loss).new_zeros(())
+        if self.temporal_loss_weight > 0 and target_latent.shape[1] > 1:
+            batch_size, T_out, C, H, W = target_latent.shape
+            alpha_bar = self.forward_process.compute_alpha_bar(step=integer_step)
+            velocity_change_error = (predicted_velocity - true_velocity).diff(dim=1)
+            assert velocity_change_error.shape == (batch_size, T_out - 1, C, H, W)
+            temporal_loss = ((1 - alpha_bar) * velocity_change_error.square()).mean()
+      
+        assert temporal_loss.shape == ()  # Scalar, including when the loss is disabled.
         zero_velocity_loss = true_velocity.square().mean()
         zero_velocity_mae = true_velocity.abs().mean()
 
@@ -760,6 +778,7 @@ class DiffusionTrainer(RequireVAEEncoders, _AbstractTrainer):
         return (
             velocity_loss,
             velocity_mae,
+            temporal_loss,
             zero_velocity_loss,
             zero_velocity_mae,
             target_latent_count,

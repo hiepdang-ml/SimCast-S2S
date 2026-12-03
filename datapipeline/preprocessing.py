@@ -39,10 +39,15 @@ class PrecipitationMask:
                 for year in self.train_metadata.years
             )
             average_weekly_precipitation, dry_weeks, total_weeks = self.summarize_weekly_precipitation(daily_mm)
-            dry: NDArray[np.bool_] = (average_weekly_precipitation <= self.THRESHOLD_MM) | (
-                dry_weeks * 100 > self.dry_week_percent * total_weeks
+            self.masks[sim_id] = torch.from_numpy(
+                self.mask_from_weekly_summary(average_weekly_precipitation, dry_weeks, total_weeks),
             )
-            self.masks[sim_id] = torch.from_numpy(dry)
+
+    def mask_from_weekly_summary(
+        self, mean: NDArray[np.float32], dry_weeks: NDArray[np.int64], total_weeks: int,
+    ) -> NDArray[np.bool_]:
+        """Mark pixels that meet either configured dry-precipitation cutoff."""
+        return (mean <= self.THRESHOLD_MM) | (dry_weeks * 100 > self.dry_week_percent * total_weeks)
 
     def summarize_weekly_precipitation(self, daily_mm: Iterable[NDArray[np.float32]]) -> tuple[NDArray[np.float32], NDArray[np.int64], int]:
         """Return average weekly precipitation, inclusive threshold counts, and the number of complete weeks."""

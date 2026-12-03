@@ -21,7 +21,7 @@ from common.utils import TorchDictIO, ParamCounter
 from common.configs import MetaData
 from models.baselines import CNN, UNet, Climatology
 from models.simcasts2s import (
-    VAE, VAEEncoder, VAEDecoder, Denoiser,
+    VAE, VAEEncoder, VAEDecoder, Denoiser, PreparedConditioning,
     CosineNoiseScheduler, ReverseProcess
 )
 from .common import RequireVAEEncoders
@@ -148,35 +148,40 @@ class _WeeklyPredictor(_AbstractPredictor):
             raise ValueError("The number of daily frames must be positive and divisible by 7")
         return daily.reshape(*daily.shape[:-4], n_days // 7, 7, H, W, C).mean(dim=-4)
 
-    def _save_weekly_results(
+    def _save_forecast_results(
         self,
         fields: dict[str, torch.Tensor],
-        week_infos: list[list[SampleInfo]],
+        period_infos: list[list[SampleInfo]],
         *,
         prediction_key: Literal["prediction", "ensemble_mean"],
         member_idx: int | None = None,
         ensemble_size: int | None = None,
+        forecast_day: int | None = None,
     ) -> None:
-        """Save one spatial field per week and variable, for deterministic forecasts, members, or aggregates."""
+        """Save one spatial field per forecast period and variable."""
+        n_periods = self.n_output_weeks if forecast_day is None else 1
+        period_kind = "week" if forecast_day is None else "day"
         expected_shape: tuple[int, int, int, int, int] = (
-            len(week_infos), self.n_output_weeks, self.H, self.W, self.out_features,
+            len(period_infos), n_periods, self.H, self.W, self.out_features,
         )
-        assert all(len(infos) == self.n_output_weeks for infos in week_infos)
+        assert all(len(infos) == n_periods for infos in period_infos)
         assert all(value.shape == expected_shape for value in fields.values())
         suffix: str = "pt"
         if ensemble_size is not None:
             suffix = f"ens_{member_idx:04d}.pt" if member_idx is not None else "ens_aggregate.pt"
         regions: tuple[str, ...] = ("global", "tropical", "extratropical")
-        # loop over each sample -> each week -> each output variable
-        for sample_idx, sample_week_infos in enumerate(week_infos):
-            for week_idx, week_info in enumerate(sample_week_infos):
-                forecast_week: int = self.dataset.metadata.n_lead_days // 7 + week_idx + 1
+        for sample_idx, sample_periods in enumerate(period_infos):
+            for period_idx, period_info in enumerate(sample_periods):
+                period_number = (
+                    self.dataset.metadata.n_lead_days // 7 + period_idx + 1
+                    if forecast_day is None else forecast_day
+                )
                 for idx, output_name in enumerate(self.output_names):
-                    prediction: torch.Tensor = fields[prediction_key][sample_idx, week_idx, ..., idx]
-                    groundtruth: torch.Tensor = fields["groundtruth"][sample_idx, week_idx, ..., idx]
-                    # Independent CPU storage prevents saving other weeks through tensor views.
+                    prediction: torch.Tensor = fields[prediction_key][sample_idx, period_idx, ..., idx]
+                    groundtruth: torch.Tensor = fields["groundtruth"][sample_idx, period_idx, ..., idx]
+                    # Copy to independent CPU storage before saving.
                     result: dict[str, Any] = {
-                        name: value[sample_idx, week_idx, ..., idx].detach().to(device="cpu", copy=True)
+                        name: value[sample_idx, period_idx, ..., idx].detach().to(device="cpu", copy=True)
                         for name, value in fields.items()
                     }
                     for metric_name, metric in (("mse", self.mse), ("mae", self.mae)):
@@ -188,21 +193,21 @@ class _WeeklyPredictor(_AbstractPredictor):
                     for region in regions:
                         result[f"{region}_rmse"] = result[f"{region}_mse"] ** 0.5
 
-                    prefix: str = self._make_filename_prefix(sampleinfo=week_info, output_name=output_name)
-                    prefix += f"_week{forecast_week:02d}"
+                    prefix: str = self._make_filename_prefix(sampleinfo=period_info, output_name=output_name)
+                    prefix += f"_{period_kind}{period_number:02d}"
                     result.update({
                         "model_name": self.model_name.upper(),
                         "output_name": output_name,
-                        "sim_id": week_info.sim_id,
-                        "in_startdate": week_info.in_startdate,
-                        "in_enddate": week_info.in_enddate,
-                        "out_startdate": week_info.out_startdate,
-                        "out_enddate": week_info.out_enddate,
+                        "sim_id": period_info.sim_id,
+                        "in_startdate": period_info.in_startdate,
+                        "in_enddate": period_info.in_enddate,
+                        "out_startdate": period_info.out_startdate,
+                        "out_enddate": period_info.out_enddate,
                         "tropical_lats": self.tropical_lats,
                         "prefix": prefix,
                         "suffix": suffix,
-                        "forecast_week": forecast_week,
-                        "averaging_days": 7,
+                        f"forecast_{period_kind}": period_number,
+                        "averaging_days": 7 if forecast_day is None else 1,
                     })
                     filename: str = f"{prefix}.pt"
                     if ensemble_size is not None:
@@ -228,22 +233,26 @@ class _WeeklyPredictor(_AbstractPredictor):
         )
         return filename_prefix.replace("/", "")
 
-    def _get_week_infos(self, sampleinfos: list[SampleInfo], n_days: int) -> list[list[SampleInfo]]:
-        week_infos: list[list[SampleInfo]] = []
+    def _get_period_infos(
+        self, sampleinfos: list[SampleInfo], n_days: int, day_offset: int | None = None,
+    ) -> list[list[SampleInfo]]:
+        period_infos: list[list[SampleInfo]] = []
+        starts = range(0, n_days, 7) if day_offset is None else (day_offset,)
+        period_days = 7 if day_offset is None else 1
         for sampleinfo in sampleinfos:
             dates: list[str] = sampleinfo.out_dates
             assert len(dates) == n_days
-            week_infos.append([
+            period_infos.append([
                 SampleInfo(
                     sim_id=sampleinfo.sim_id,
                     in_startdate=sampleinfo.in_startdate,
                     in_enddate=sampleinfo.in_enddate,
                     out_startdate=dates[start],
-                    out_enddate=dates[start + 6],
+                    out_enddate=dates[start + period_days - 1],
                 )
-                for start in range(0, n_days, 7)
+                for start in starts
             ])
-        return week_infos
+        return period_infos
 
 
 class BaselinePredictor(_WeeklyPredictor):
@@ -275,14 +284,14 @@ class BaselinePredictor(_WeeklyPredictor):
         )
         prediction = self._weekly_mean(prediction)
         groundtruth = self._weekly_mean(groundtruth)
-        week_infos: list[list[SampleInfo]] = self._get_week_infos(sampleinfos, self.n_output_days)
-        self._save_weekly_results(
+        period_infos = self._get_period_infos(sampleinfos, self.n_output_days)
+        self._save_forecast_results(
             fields={
                 "groundtruth": groundtruth,
                 "prediction": prediction,
                 "error_map": self.error_map(prediction=prediction, groundtruth=groundtruth),
             },
-            week_infos=week_infos,
+            period_infos=period_infos,
             prediction_key="prediction",
         )
         return prediction, groundtruth
@@ -394,7 +403,14 @@ class SimCastS2SPredictor(RequireVAEEncoders, _WeeklyPredictor):
         ensemble_size: int,
         inference_steps: int,
         batch_size: int = 1,
+        day_index: int | None = None,
     ) -> None:
+        first_day = dataset.metadata.n_lead_days + 1
+        last_day = dataset.metadata.n_lead_days + dataset.metadata.n_output_days
+        if day_index is not None and not first_day <= day_index <= last_day:
+            raise ValueError(f"day_index must be between {first_day} and {last_day}, got {day_index}")
+        self.day_index = day_index
+        self.day_offset = None if day_index is None else day_index - first_day
 
         super().__init__(
             net=denoiser, dataset=dataset,
@@ -465,13 +481,17 @@ class SimCastS2SPredictor(RequireVAEEncoders, _WeeklyPredictor):
         L: int = groundtruth.shape[1]
         assert groundtruth.shape[0] == condition.shape[0] == batch_size
         assert L == self.dataset.metadata.n_output_days
-        week_infos: list[list[SampleInfo]] = self._get_week_infos(sampleinfos, L)
+        period_infos = self._get_period_infos(sampleinfos, L, self.day_offset)
+        day_slice = None if self.day_offset is None else slice(self.day_offset, self.day_offset + 1)
 
-        # Encode daily fields; average only after decoding each ensemble member.
+        # The denoiser samples the full forecast sequence in either output mode.
         condition_latent: torch.Tensor
         target_latent: torch.Tensor
         condition_latent, target_latent = self.vae_encode(condition=condition, target=groundtruth)
-        groundtruth = self._weekly_mean(groundtruth)
+        prepared_conditioning: PreparedConditioning = self.denoiser.prepare_conditioning(
+            condition_latent, condition_days, target_days,
+        )
+        groundtruth = self._weekly_mean(groundtruth) if day_slice is None else groundtruth[:, day_slice]
 
         member_predictions: list[torch.Tensor] = []
         for member_idx in range(self.ensemble_size):
@@ -496,6 +516,7 @@ class SimCastS2SPredictor(RequireVAEEncoders, _WeeklyPredictor):
                     integer_step=integer_step,
                     condition_days=condition_days,
                     target_days=target_days,
+                    prepared_conditioning=prepared_conditioning,
                 )
                 target_latent_k, target_latent_0 = self.reverse_process.sample(
                     target_k=target_latent_k, predicted_velocity=predicted_velocity, k=integer_step,
@@ -506,24 +527,29 @@ class SimCastS2SPredictor(RequireVAEEncoders, _WeeklyPredictor):
             # At k=0 (last denoising step), target_latent_k = target_latent_0
             assert target_latent_k.isclose(target_latent_0).all()
             # Decode daily fields in the dataset's standardized-anomaly units.
+            if day_slice is not None:
+                target_latent_0 = target_latent_0[:, day_slice]
+            decoded_days = target_latent_0.shape[1]
             prediction: torch.Tensor = self.precip_decoder(target_latent_0.flatten(0, 1))
-            assert prediction.shape == (batch_size * L, 1, self.H, self.W, self.out_features)
-            prediction = prediction.reshape(batch_size, L, self.H, self.W, self.out_features)
-            prediction = self._weekly_mean(prediction)
+            assert prediction.shape == (batch_size * decoded_days, 1, self.H, self.W, self.out_features)
+            prediction = prediction.reshape(batch_size, decoded_days, self.H, self.W, self.out_features)
+            if day_slice is None:
+                prediction = self._weekly_mean(prediction)
             member_predictions.append(prediction)
-            self._save_weekly_results(
+            self._save_forecast_results(
                 fields={
                     "groundtruth": groundtruth,
                     "prediction": prediction,
                     "error_map": self.error_map(prediction=prediction, groundtruth=groundtruth),
                 },
-                week_infos=week_infos,
+                period_infos=period_infos,
                 prediction_key="prediction",
                 member_idx=member_idx,
                 ensemble_size=self.ensemble_size,
+                forecast_day=self.day_index,
             )
 
-        # Reduce across members, preserving batch and week dimensions.
+        # Reduce across members, preserving batch and forecast period dimensions.
         stack: torch.Tensor = torch.stack(member_predictions, dim=0)
         del member_predictions
         ensemble_var: torch.Tensor
@@ -534,10 +560,10 @@ class SimCastS2SPredictor(RequireVAEEncoders, _WeeklyPredictor):
         quantile_percentages: tuple[int, ...] = (1, 5, 10, 25, 50, 75, 90, 95, 99)
         probabilities: torch.Tensor = stack.new_tensor(quantile_percentages) / 100
         quantiles: torch.Tensor = stack.new_empty((len(quantile_percentages), *ensemble_mean.shape))
-        # Bound sorting memory by computing all quantiles for one sample/week at a time.
+        # Bound sorting memory by computing quantiles for one sample and period at a time.
         for sample_idx in range(batch_size):
-            for week_idx in range(self.n_output_weeks):
-                quantiles[:, sample_idx, week_idx] = stack[:, sample_idx, week_idx].quantile(
+            for period_idx in range(ensemble_mean.shape[1]):
+                quantiles[:, sample_idx, period_idx] = stack[:, sample_idx, period_idx].quantile(
                     q=probabilities, dim=0,
                 )
         del stack
@@ -545,7 +571,7 @@ class SimCastS2SPredictor(RequireVAEEncoders, _WeeklyPredictor):
             f"ensemble_q{percentage:03d}": quantiles[i]
             for i, percentage in enumerate(quantile_percentages)
         }
-        self._save_weekly_results(
+        self._save_forecast_results(
             fields={
                 "groundtruth": groundtruth,
                 "ensemble_mean": ensemble_mean,
@@ -555,9 +581,10 @@ class SimCastS2SPredictor(RequireVAEEncoders, _WeeklyPredictor):
                 "error_mean_frame": self.error_map(prediction=ensemble_mean, groundtruth=groundtruth),
                 "error_q050_frame": self.error_map(prediction=quantile_fields["ensemble_q050"], groundtruth=groundtruth),
             },
-            week_infos=week_infos,
+            period_infos=period_infos,
             prediction_key="ensemble_mean",
             ensemble_size=self.ensemble_size,
+            forecast_day=self.day_index,
         )
 
         return ensemble_mean, groundtruth
@@ -671,12 +698,18 @@ class Visualizer:
             error_frame = cast(torch.Tensor, result_object["error_mean_frame"])
             uncertainty_frame = cast(torch.Tensor, result_object["ensemble_var"])
 
+        if "forecast_day" in result_object:
+            output_label = f"Day {result_object['forecast_day']} | {result_object['out_startdate']}"
+        else:
+            output_label = (
+                f"Week {result_object['forecast_week']} | "
+                f"{result_object['out_startdate']} - {result_object['out_enddate']} (Mean)"
+            )
         # Make title
         title: str = (
             f"{result_object['model_name']}: {result_object['output_name']} - {result_object['sim_id']} ({ensemble_label})\n"
             f"[In]: {result_object['in_startdate']} - {result_object['in_enddate']}\n"
-            f"[Out]: Week {result_object['forecast_week']} | "
-            f"{result_object['out_startdate']} - {result_object['out_enddate']} (Mean)\n"
+            f"[Out]: {output_label}\n"
             f"RMSE (Global): {result_object['global_rmse']:.4f}, MAE (Global): {result_object['global_mae']:.4f}\n"
             f"RMSE (Tropic): {result_object['tropical_rmse']:.4f}, MAE (Tropic): {result_object['tropical_mae']:.4f}\n"
             f"RMSE (Extratropic): {result_object['extratropical_rmse']:.4f}, MAE (Extratropic): {result_object['extratropical_mae']:.4f}\n"

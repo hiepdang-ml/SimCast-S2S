@@ -377,12 +377,16 @@ class DiffusionConfig(BaseConfig):
         self.transformer_feedforward_dim: int = self._config["transformer_feedforward_dim"]
         self.n_attention_heads: int = self._config["n_attention_heads"]
         self.transformer_maxlength: int = self._config["transformer_maxlength"]
+        self.history_condition_bias: bool = self._config.get("history_condition_bias", False)
+        self.lead_condition_bias: bool = self._config.get("lead_condition_bias", False)
+        self.coarse_condition_mixing: bool = self._config.get("coarse_condition_mixing", False)
         self.train_steps: int = self._config["train_steps"]
         self.inference_steps: int = self._config["inference_steps"]
         self.cosine_offset: float = float(self._config.get("cosine_offset", 0.008))
         self.eta: float = float(self._config["eta"])
         self.ensemble_size: int = int(self._config["ensemble_size"])
         self.learning_rate: float = float(self._config["learning_rate"])
+        self.temporal_loss_weight: float = float(self._config["temporal_loss_weight"])
         self.vae_wind_checkpoint: Path = Path(self._config["vae_wind_checkpoint"])
         self.vae_mass_checkpoint: Path = Path(self._config["vae_mass_checkpoint"])
         self.vae_thermal_checkpoint: Path = Path(self._config["vae_thermal_checkpoint"])
@@ -415,12 +419,16 @@ class DiffusionConfig(BaseConfig):
             "transformer_feedforward_dim": self.transformer_feedforward_dim,
             "n_attention_heads": self.n_attention_heads,
             "transformer_maxlength": self.transformer_maxlength,
+            "history_condition_bias": self.history_condition_bias,
+            "lead_condition_bias": self.lead_condition_bias,
+            "coarse_condition_mixing": self.coarse_condition_mixing,
             "train_steps": self.train_steps,
             "inference_steps": self.inference_steps,
             "cosine_offset": self.cosine_offset,
             "eta": self.eta,
             "ensemble_size": self.ensemble_size,
             "learning_rate": self.learning_rate,
+            "temporal_loss_weight": self.temporal_loss_weight,
             "train_batch_size": self.train_batch_size,
             "val_batch_size": self.val_batch_size,
             "n_epochs": self.n_epochs,

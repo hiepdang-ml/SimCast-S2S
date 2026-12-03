@@ -95,7 +95,8 @@ class ECMWFReader:
             # Daily kg m^-2 is daily mm of water equivalent. Convert to mean hourly depth in metres.
             da = (da / ERA5_TP_TO_DAILY_MM).assign_attrs(units="m")
             da = ERA5Utilities.fliplatitude(da)
-            monthly_outputs.append(self.resize(da, self.target_resolution))
+            da = self.resize(da, self.target_resolution)
+            monthly_outputs.append(da.clip(min=0, keep_attrs=True))
             print(f"Read: {filepath}")
         return xr.concat(objs=monthly_outputs, dim="time")
 
@@ -594,4 +595,4 @@ if __name__ == "__main__":
     main()
 
 
-# python -m datapipeline.readers.ecmwf --fromyear=2021 --toyear=2025
+# python datapipeline/readers/ecmwf.py --fromyear=2021 --toyear=2025

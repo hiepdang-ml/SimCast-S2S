@@ -23,6 +23,7 @@ def main(
     dataset: DatasetName,
     local_rank: int,
     batch_size: int,
+    day_index: int | None = None,
 ) -> None:
 
     # Dataset
@@ -187,6 +188,9 @@ def main(
 
     elif model.lower() == "simcast-s2s":
         model_config = DiffusionConfig()
+        result_directory = model_config.target_path / dataset
+        if day_index is not None:
+            result_directory /= f"day{day_index:02d}"
         # Denoiser
         assert model_config.from_checkpoint is not None
         print(f"Loading denoiser from {model_config.from_checkpoint}")
@@ -230,8 +234,8 @@ def main(
             ensemble_size=model_config.ensemble_size,
             dataset=test_dataset,
             landmask_path=test_metadata.landmask_path.as_posix(),
-            target_path=model_config.target_path.joinpath(f"{dataset}/tensors/").as_posix(),
-            local_rank=local_rank, batch_size=batch_size,
+            target_path=(result_directory / "tensors").as_posix(),
+            local_rank=local_rank, batch_size=batch_size, day_index=day_index,
         ).predict()
 
     else:
@@ -271,12 +275,21 @@ if __name__ == "__main__":
         "--batch-size", type=int, required=True,
         help="Number of forecast samples per GPU inference batch",
     )
+    parser.add_argument(
+        "--day-index", type=int,
+        help="SimCast-S2S forecast lead day, starting at 15. Defaults to weekly averages.",
+    )
     args: argparse.Namespace = parser.parse_args()
     if args.batch_size <= 0:
         parser.error("--batch-size must be positive")
+    if args.day_index is not None and args.model != "simcast-s2s":
+        parser.error("--day-index requires --model=simcast-s2s")
 
     local_rank: int = setup_ddp()
     try:
-        main(model=args.model, dataset=args.dataset, local_rank=local_rank, batch_size=args.batch_size)
+        main(
+            model=args.model, dataset=args.dataset, local_rank=local_rank,
+            batch_size=args.batch_size, day_index=args.day_index,
+        )
     finally:
         cleanup_ddp()

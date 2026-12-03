@@ -1,21 +1,21 @@
 #!/bin/bash
 
-#SBATCH --time=12:00:00
+#SBATCH --time=3:00:00
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=512G
-#SBATCH --gres=gpu:b200:2
+#SBATCH --gres=gpu:rtx_pro_6000:2
 #SBATCH --partition=gpu
 #SBATCH --mail-user=zgp2ps@virginia.edu
 #SBATCH --mail-type=ALL
 #SBATCH --account=mamalakislab
 #SBATCH --output=./.slurmlogs/%j.out
-#SBATCH --job-name="diffusionv3"
+#SBATCH --job-name="diff-v4"
 
 source $HOME/.bashrc &&
 source $HOME/miniconda3/etc/profile.d/conda.sh &&
-conda activate SimCast-S2S-B200 &&
+conda activate SimCast-S2S &&
 export PYTHONPATH=$HOME/SimCast-S2S &&
 
 export NCCL_IB_DISABLE=1
@@ -32,6 +32,4 @@ export TORCH_DISTRIBUTED_DEBUG=DETAIL
 export CUDA_DEVICE_MAX_CONNECTIONS=1
 
 # Force IPv4 localhost for single-node runs to avoid AF errors
-export MASTER_ADDR=127.0.0.1
-export MASTER_PORT=29504
-torchrun --master_addr=${MASTER_ADDR} --master_port=${MASTER_PORT} --nproc_per_node=${SLURM_GPUS_ON_NODE} train.py --model=diffusion --dataset=cesm2
+torchrun --standalone --nproc_per_node=${SLURM_GPUS_ON_NODE} train.py --model=diffusion --dataset=cesm2

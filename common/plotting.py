@@ -13,6 +13,41 @@ class _BasePlotter:
         self.dirpath: pathlib.Path = pathlib.Path(dirpath)
         self.dirpath.mkdir(parents=True, exist_ok=True)
 
+    @staticmethod
+    def _contour_grid(ax, coords, data, data_crs):
+        latitudes, longitudes = coords
+        if data_crs is None:
+            return (longitudes, latitudes, data), {}
+
+        # Project grid points before contouring to avoid clipping filled polygons
+        # in Cartopy's geometry projection code.
+        longitudes = np.asarray(longitudes, dtype=np.float64)
+        longitude_step = np.median(np.abs(np.diff(longitudes)))
+        if 360.0 - np.ptp(longitudes) <= 1.01 * longitude_step:
+            center = ax.projection.proj4_params["lon_0"]
+            relative_longitudes = (longitudes - center + 180.0) % 360.0 - 180.0
+            longitudes, order = np.unique(relative_longitudes, return_index=True)
+            data = np.asarray(data)[:, order]
+
+            # Give both map edges the same value, interpolated across the seam
+            # if the grid has no sample there. Stay just inside PROJ's wrap point.
+            edge = 180.0 - 1e-8
+            if longitudes[0] == -180.0:
+                seam = data[:, :1]
+                longitudes[0] = -edge
+            else:
+                gap = 360.0 + longitudes[0] - longitudes[-1]
+                weight = (180.0 - longitudes[-1]) / gap
+                seam = (1.0 - weight) * data[:, -1:] + weight * data[:, :1]
+                longitudes = np.r_[-edge, longitudes]
+                data = np.concatenate((seam, data), axis=1)
+            longitudes = np.r_[longitudes, edge]
+            data = np.concatenate((data, seam), axis=1)
+            data_crs = ccrs.PlateCarree(central_longitude=center)
+
+        longitude_grid, latitude_grid = np.meshgrid(longitudes, latitudes)
+        return (longitude_grid, latitude_grid, data), {"transform": data_crs, "transform_first": True}
+
     def plot_layer(
         self,
         ax, data: torch.Tensor,
@@ -22,11 +57,12 @@ class _BasePlotter:
         data_crs: Any | None = None,
     ) -> None:
         levels = np.linspace(vmin, vmax, 17)
+        grid, contour_options = self._contour_grid(ax, coords, data, data_crs)
         im = ax.contourf(
-            coords[1], coords[0], data,
+            *grid,
             levels=levels, cmap=cmap, vmin=vmin, vmax=vmax,
             extend="both",
-            transform=data_crs,
+            **contour_options,
         )
         ax.set_title(title, fontsize=12)
         if data_crs is None:
@@ -56,14 +92,13 @@ class _BasePlotter:
         data_crs: Any | None = None,
     ) -> None:
         for ax in axs:
+            grid, contour_options = self._contour_grid(ax, coords, landmask, data_crs)
             ax.contour(
-                coords[1],
-                coords[0],
-                landmask,
+                *grid,
                 levels=[0.5],
                 colors='black',
                 linewidths=1,
-                transform=data_crs,
+                **contour_options,
             )
             if data_crs is not None:
                 ax.set_global()

@@ -494,6 +494,9 @@ def main(
                 transformer_maxlength=diffusion_config.transformer_maxlength,
                 is_finetuning=False,
                 lora_rank=0,
+                history_condition_bias=diffusion_config.history_condition_bias,
+                lead_condition_bias=diffusion_config.lead_condition_bias,
+                coarse_condition_mixing=diffusion_config.coarse_condition_mixing,
             )
             noise_scheduler = build_noise_scheduler(diffusion_config.noise_schedule_config)
         print(f"Training Diffusion with schedule: {noise_scheduler.to_config()}")
@@ -513,6 +516,7 @@ def main(
             train_batch_size=diffusion_config.train_batch_size,
             val_batch_size=diffusion_config.val_batch_size,
             local_rank=local_rank,
+            temporal_loss_weight=diffusion_config.temporal_loss_weight,
         )
         trainer.train(
             n_epochs=diffusion_config.n_epochs,
