@@ -1,9 +1,8 @@
 from argparse import ArgumentParser, Namespace
 from pathlib import Path
 from functools import cached_property
-from itertools import product
 import datetime as dt
-from typing import Any
+from typing import Any, Literal
 import numpy as np
 from numpy.typing import NDArray
 import xarray as xr
@@ -381,13 +380,16 @@ class ECMWFGenerator:
         return dt.datetime(1970, 1, 1) + dt.timedelta(microseconds=timestamp_us)
 
     def get_sample_info(self, sample_id: int, week_idx: int) -> SampleInfo:
+        start = week_idx * 7
+        return self._sample_info(sample_id, start, start + 6)
+
+    def _sample_info(self, sample_id: int, first_day: int, last_day: int) -> SampleInfo:
         prediction_time: NDArray[np.datetime64] = self.sample_timearray_lookup[sample_id]
         assert prediction_time.shape == (self.n_output_days,)
         init_time: np.datetime64 = self.prediction_array.coords["time"].values[sample_id]
         init_dt: dt.datetime = self._to_datetime(init_time)
-        start: int = week_idx * 7
-        out_start_dt: dt.datetime = self._to_datetime(prediction_time[start])
-        out_end_dt: dt.datetime = self._to_datetime(prediction_time[start + 6])
+        out_start_dt: dt.datetime = self._to_datetime(prediction_time[first_day])
+        out_end_dt: dt.datetime = self._to_datetime(prediction_time[last_day])
         return SampleInfo(
             sim_id="ecmwf",
             in_startdate=init_dt.strftime("%Y/%m/%d"),
@@ -404,16 +406,17 @@ class ECMWFGenerator:
     def get_groundtruth(self, sample_id: int, week_idx: int) -> torch.Tensor:
         prediction_time: NDArray[np.datetime64] = self.sample_timearray_lookup[sample_id]
         assert prediction_time.shape == (self.n_output_days,)
-        tensors: list[torch.Tensor] = []
         start: int = week_idx * 7
-        for value in prediction_time[start:start + 7]:
-            day_key: np.datetime64 = value.astype("datetime64[D]")
-            if day_key not in self.era5_truth:
-                raise KeyError(f"Missing ERA5 groundtruth for valid_time={day_key}")
-            tensors.append(self.era5_truth[day_key])
+        tensors = [self._daily_groundtruth(value) for value in prediction_time[start:start + 7]]
         groundtruth: torch.Tensor = torch.stack(tensors, dim=0)
         assert groundtruth.shape == (7, self.H, self.W)
         return groundtruth.mean(dim=0)
+
+    def _daily_groundtruth(self, valid_time: np.datetime64) -> torch.Tensor:
+        day_key = valid_time.astype("datetime64[D]")
+        if day_key not in self.era5_truth:
+            raise KeyError(f"Missing ERA5 groundtruth for valid_time={day_key}")
+        return self.era5_truth[day_key]
 
     def _make_filename_prefix(self, sampleinfo: SampleInfo) -> str:
         prefix: str = (
@@ -424,147 +427,98 @@ class ECMWFGenerator:
         return prefix.replace("/", "")
 
     def generate(self, target_dir: str | Path) -> None:
-        global_mse: float
-        tropical_mse: float
-        extratropical_mse: float
-        global_rmse: float
-        tropical_rmse: float
-        extratropical_rmse: float
-        global_mae: float
-        tropical_mae: float
-        extratropical_mae: float
-        torchio: TorchDictIO = TorchDictIO(dirpath=Path(target_dir).as_posix())
-        for sample_id, week_idx in product(range(self.n_samples), range(self.n_output_weeks)):
-            sampleinfo: SampleInfo = self.get_sample_info(sample_id=sample_id, week_idx=week_idx)
-            prediction: torch.Tensor = self.get_prediction(sample_id=sample_id, week_idx=week_idx)
-            groundtruth: torch.Tensor = self.get_groundtruth(sample_id=sample_id, week_idx=week_idx)
-            assert prediction.shape == (self.n_members, self.H, self.W)
-            assert groundtruth.shape == (self.H, self.W)
-            forecast_week: int = self.metadata.n_lead_days // 7 + week_idx + 1
-            prefix: str = self._make_filename_prefix(sampleinfo=sampleinfo) + f"_week{forecast_week:02d}"
-
-            for member_idx in range(self.n_members):
-                prediction_frame: torch.Tensor = prediction[member_idx].clone()
-                error_frame: torch.Tensor = groundtruth - prediction_frame
-                global_mse_, tropical_mse_, extratropical_mse_ = self.mse(
-                    prediction=prediction_frame, groundtruth=groundtruth
+        """Export daily fields and weekly averages under the dataset output directory."""
+        dataset_dir = Path(target_dir)
+        daily_io = TorchDictIO(dirpath=(dataset_dir / "daily" / "tensors").as_posix())
+        weekly_io = TorchDictIO(dirpath=(dataset_dir / "weekly" / "tensors").as_posix())
+        for sample_id in range(self.n_samples):
+            for day_idx, valid_time in enumerate(self.sample_timearray_lookup[sample_id]):
+                self._save_period(
+                    daily_io, self._sample_info(sample_id, day_idx, day_idx),
+                    self.prediction_tensor[:, sample_id, day_idx], self._daily_groundtruth(valid_time),
+                    period="day", lead=self.metadata.n_lead_days + day_idx + 1,
                 )
-                global_mse = global_mse_.item()
-                tropical_mse = tropical_mse_.item()
-                extratropical_mse = extratropical_mse_.item()
-                global_rmse = global_mse ** 0.5
-                tropical_rmse = tropical_mse ** 0.5
-                extratropical_rmse = extratropical_mse ** 0.5
-                global_mae_, tropical_mae_, extratropical_mae_ = self.mae(
-                    prediction=prediction_frame, groundtruth=groundtruth
+            for week_idx in range(self.n_output_weeks):
+                self._save_period(
+                    weekly_io, self.get_sample_info(sample_id, week_idx),
+                    self.get_prediction(sample_id, week_idx), self.get_groundtruth(sample_id, week_idx),
+                    period="week", lead=self.metadata.n_lead_days // 7 + week_idx + 1,
                 )
-                global_mae = global_mae_.item()
-                tropical_mae = tropical_mae_.item()
-                extratropical_mae = extratropical_mae_.item()
-                suffix: str = f"ens_{member_idx:04d}.pt"
-                result_object: dict[str, Any] = {
-                    "groundtruth": groundtruth,
-                    "prediction": prediction_frame,
-                    "error_map": error_frame,
-                    "global_mse": global_mse,
-                    "tropical_mse": tropical_mse,
-                    "extratropical_mse": extratropical_mse,
-                    "global_rmse": global_rmse,
-                    "tropical_rmse": tropical_rmse,
-                    "extratropical_rmse": extratropical_rmse,
-                    "global_mae": global_mae,
-                    "tropical_mae": tropical_mae,
-                    "extratropical_mae": extratropical_mae,
-                    "model_name": self.model_name,
-                    "output_name": self.output_name,
-                    "sim_id": sampleinfo.sim_id,
-                    "in_startdate": sampleinfo.in_startdate,
-                    "in_enddate": sampleinfo.in_enddate,
-                    "out_startdate": sampleinfo.out_startdate,
-                    "out_enddate": sampleinfo.out_enddate,
-                    "forecast_week": forecast_week,
-                    "averaging_days": 7,
-                    "tropical_lats": self.tropical_lats,
-                    "ensemble_size": self.n_members,
-                    "ensemble_member": member_idx + 1,
-                    "ensemble_stat": "member",
-                    "prefix": prefix,
-                    "suffix": suffix,
-                }
-                torchio.save(obj=result_object, filename=f"{prefix}_{suffix}")
 
-            ensemble_mean: torch.Tensor = prediction.mean(dim=0)
-            ensemble_var: torch.Tensor = prediction.var(dim=0, unbiased=self.n_members > 1)
-            ensemble_std: torch.Tensor = ensemble_var.sqrt()
-            ensemble_q001: torch.Tensor = prediction.quantile(q=0.01, dim=0)
-            ensemble_q005: torch.Tensor = prediction.quantile(q=0.05, dim=0)
-            ensemble_q010: torch.Tensor = prediction.quantile(q=0.10, dim=0)
-            ensemble_q025: torch.Tensor = prediction.quantile(q=0.25, dim=0)
-            ensemble_q050: torch.Tensor = prediction.quantile(q=0.50, dim=0)
-            ensemble_q075: torch.Tensor = prediction.quantile(q=0.75, dim=0)
-            ensemble_q090: torch.Tensor = prediction.quantile(q=0.90, dim=0)
-            ensemble_q095: torch.Tensor = prediction.quantile(q=0.95, dim=0)
-            ensemble_q099: torch.Tensor = prediction.quantile(q=0.99, dim=0)
-            error_mean_frame: torch.Tensor = groundtruth - ensemble_mean
-            error_q050_frame: torch.Tensor = groundtruth - ensemble_q050
-            global_mse_, tropical_mse_, extratropical_mse_ = self.mse(
-                prediction=ensemble_mean, groundtruth=groundtruth
-            )
-            global_mse = global_mse_.item()
-            tropical_mse = tropical_mse_.item()
-            extratropical_mse = extratropical_mse_.item()
-            global_rmse = global_mse ** 0.5
-            tropical_rmse = tropical_mse ** 0.5
-            extratropical_rmse = extratropical_mse ** 0.5
-            global_mae_, tropical_mae_, extratropical_mae_ = self.mae(
-                prediction=ensemble_mean, groundtruth=groundtruth
-            )
-            global_mae = global_mae_.item()
-            tropical_mae = tropical_mae_.item()
-            extratropical_mae = extratropical_mae_.item()
-            suffix = "ens_aggregate.pt"
-            result_object = {
-                "groundtruth": groundtruth,
-                "ensemble_mean": ensemble_mean,
-                "ensemble_std": ensemble_std,
-                "ensemble_var": ensemble_var,
-                "ensemble_q001": ensemble_q001,
-                "ensemble_q005": ensemble_q005,
-                "ensemble_q010": ensemble_q010,
-                "ensemble_q025": ensemble_q025,
-                "ensemble_q050": ensemble_q050,
-                "ensemble_q075": ensemble_q075,
-                "ensemble_q090": ensemble_q090,
-                "ensemble_q095": ensemble_q095,
-                "ensemble_q099": ensemble_q099,
-                "error_mean_frame": error_mean_frame,
-                "error_q050_frame": error_q050_frame,
-                "global_mse": global_mse,
-                "tropical_mse": tropical_mse,
-                "extratropical_mse": extratropical_mse,
-                "global_rmse": global_rmse,
-                "tropical_rmse": tropical_rmse,
-                "extratropical_rmse": extratropical_rmse,
-                "global_mae": global_mae,
-                "tropical_mae": tropical_mae,
-                "extratropical_mae": extratropical_mae,
-                "model_name": self.model_name,
-                "output_name": self.output_name,
-                "sim_id": sampleinfo.sim_id,
-                "in_startdate": sampleinfo.in_startdate,
-                "in_enddate": sampleinfo.in_enddate,
-                "out_startdate": sampleinfo.out_startdate,
-                "out_enddate": sampleinfo.out_enddate,
-                "forecast_week": forecast_week,
-                "averaging_days": 7,
-                "tropical_lats": self.tropical_lats,
-                "ensemble_size": self.n_members,
-                "ensemble_member": -1,
-                "ensemble_stat": "aggregate",
-                "prefix": prefix,
+    def _forecast_metrics(self, prediction: torch.Tensor, groundtruth: torch.Tensor) -> dict[str, float]:
+        metrics: dict[str, float] = {}
+        regions = ("global", "tropical", "extratropical")
+        for name, metric in (("mse", self.mse), ("mae", self.mae)):
+            values = metric(prediction=prediction, groundtruth=groundtruth)
+            for region, value in zip(regions, values):
+                metrics[f"{region}_{name}"] = value.item()
+        for region in regions:
+            metrics[f"{region}_rmse"] = metrics[f"{region}_mse"] ** 0.5
+        return metrics
+
+    def _save_period(
+        self,
+        torchio: TorchDictIO,
+        sampleinfo: SampleInfo,
+        prediction: torch.Tensor,
+        groundtruth: torch.Tensor,
+        *,
+        period: Literal["day", "week"],
+        lead: int,
+    ) -> None:
+        assert prediction.shape == (self.n_members, self.H, self.W)
+        assert groundtruth.shape == (self.H, self.W)
+        prefix = self._make_filename_prefix(sampleinfo) + f"_{period}{lead:02d}"
+        metadata: dict[str, Any] = {
+            # Daily fields can share storage with the entire ERA5 year.
+            "groundtruth": groundtruth.clone(),
+            "model_name": self.model_name,
+            "output_name": self.output_name,
+            "sim_id": sampleinfo.sim_id,
+            "in_startdate": sampleinfo.in_startdate,
+            "in_enddate": sampleinfo.in_enddate,
+            "out_startdate": sampleinfo.out_startdate,
+            "out_enddate": sampleinfo.out_enddate,
+            f"forecast_{period}": lead,
+            "averaging_days": 1 if period == "day" else 7,
+            "tropical_lats": self.tropical_lats,
+            "ensemble_size": self.n_members,
+            "prefix": prefix,
+        }
+        for member_idx, member in enumerate(prediction):
+            suffix = f"ens_{member_idx:04d}.pt"
+            result = {
+                **metadata,
+                "prediction": member.clone(),
+                "error_map": groundtruth - member,
+                **self._forecast_metrics(member, groundtruth),
+                "ensemble_member": member_idx + 1,
+                "ensemble_stat": "member",
                 "suffix": suffix,
             }
-            torchio.save(obj=result_object, filename=f"{prefix}_{suffix}")
+            torchio.save(obj=result, filename=f"{prefix}_{suffix}")
+
+        ensemble_mean = prediction.mean(dim=0)
+        ensemble_var = prediction.var(dim=0, unbiased=self.n_members > 1)
+        percentages = (1, 5, 10, 25, 50, 75, 90, 95, 99)
+        probabilities = prediction.new_tensor(percentages) / 100
+        quantiles = prediction.quantile(q=probabilities, dim=0)
+        quantile_fields = {f"ensemble_q{percent:03d}": value for percent, value in zip(percentages, quantiles)}
+        suffix = "ens_aggregate.pt"
+        result = {
+            **metadata,
+            "ensemble_mean": ensemble_mean,
+            "ensemble_std": ensemble_var.sqrt(),
+            "ensemble_var": ensemble_var,
+            **quantile_fields,
+            "error_mean_frame": groundtruth - ensemble_mean,
+            "error_q050_frame": groundtruth - quantile_fields["ensemble_q050"],
+            **self._forecast_metrics(ensemble_mean, groundtruth),
+            "ensemble_member": -1,
+            "ensemble_stat": "aggregate",
+            "suffix": suffix,
+        }
+        torchio.save(obj=result, filename=f"{prefix}_{suffix}")
 
 
 def main() -> None:
@@ -588,7 +542,7 @@ def main() -> None:
             from_year=year,
             to_year=year,
         )
-        generator.generate(target_dir=model_config.target_path.joinpath(f"{dataset}/tensors/"))
+        generator.generate(target_dir=model_config.target_path / dataset)
 
 
 if __name__ == "__main__":
