@@ -86,7 +86,7 @@ class _Finetunable:
             param.requires_grad = id(param) in adaptation_parameter_ids
         print(
             f"{self.name} backbone has been frozen; LoRA adapters, "
-            "normalization affine parameters, velocity head, and optional conditioning "
+            "normalization affine parameters, velocity head, and conditioning "
             "modules remain trainable"
         )
 
@@ -368,9 +368,9 @@ class _LeadConditioning(nn.Module):
 
 
 class PreparedConditioning(NamedTuple):
-    down_bias: torch.Tensor | None
-    mid_bias: torch.Tensor | None
-    mid_condition: torch.Tensor | None
+    down_bias: torch.Tensor
+    mid_bias: torch.Tensor
+    mid_condition: torch.Tensor
 
 
 class _TransformerEncoderLayer(nn.Module):
@@ -580,6 +580,7 @@ class _Transformer(nn.Module):
         n_encoder_layers: int,
         n_decoder_layers: int,
         maxlength: int,
+        condition_group_dims: tuple[int, ...],
     ):
         super().__init__()
         self.q_dim: int = q_dim
@@ -590,19 +591,25 @@ class _Transformer(nn.Module):
         self.n_encoder_layers: int = n_encoder_layers
         self.n_decoder_layers: int = n_decoder_layers
         self.maxlength: int = maxlength
+        self.condition_group_dims = condition_group_dims
 
         self.encoder = _TransformerEncoder(
-            kv_dim=kv_dim, model_dim=model_dim, n_heads=n_heads,
+            kv_dim=model_dim, model_dim=model_dim, n_heads=n_heads,
             feedforward_dim=feedforward_dim, n_layers=n_encoder_layers,
         )
         self.decoder = _TransformerDecoder(
             q_dim=q_dim, model_dim=model_dim, n_heads=n_heads,
             feedforward_dim=feedforward_dim, n_layers=n_decoder_layers,
         )
-        self.kv_pos_embedding = nn.Parameter(torch.randn(1, maxlength, kv_dim) * 0.02)
+        max_source_days = maxlength // len(condition_group_dims)
+        self.kv_pos_embedding = nn.Parameter(torch.randn(1, max_source_days, model_dim) * 0.02)
         self.q_pos_embedding = nn.Parameter(torch.randn(1, maxlength, q_dim) * 0.02)
-        self.kv_day_embedding = _SinusoidEmbedding(embedding_dim=kv_dim)
+        self.kv_day_embedding = _SinusoidEmbedding(embedding_dim=model_dim)
         self.q_day_embedding = _SinusoidEmbedding(embedding_dim=q_dim)
+        self.group_projections = nn.ModuleList(
+            nn.Linear(2 * latent_dim, model_dim) for latent_dim in condition_group_dims
+        )
+        self.kv_group_embedding = nn.Parameter(torch.randn(len(condition_group_dims), model_dim) * 0.02)
 
     def forward(
         self,
@@ -620,8 +627,25 @@ class _Transformer(nn.Module):
         assert src_N == tgt_N == src_day_N == tgt_day_N
         assert src_L == src_day_L
         assert tgt_L == tgt_day_L
-        assert src_L <= self.maxlength and tgt_L <= self.maxlength
-        src = src + self.kv_pos_embedding[:, :src_L, :] + self.kv_day_embedding(src_days)
+        source_tokens = src_L * len(self.condition_group_dims)
+        if max(source_tokens, tgt_L) > self.maxlength:
+            raise ValueError(
+                f"transformer_maxlength={self.maxlength} is too small for "
+                f"{source_tokens} input tokens and {tgt_L} forecast tokens"
+            )
+        # The worker stores all group means before all group standard deviations.
+        mean, std = src.chunk(2, dim=-1)
+        group_tokens = torch.stack([
+            projection(torch.cat([group_mean, group_std], dim=-1))
+            for projection, group_mean, group_std in zip(
+                self.group_projections,
+                mean.split(self.condition_group_dims, dim=-1),
+                std.split(self.condition_group_dims, dim=-1),
+            )
+        ], dim=2)
+        source_days = self.kv_pos_embedding[:, :src_L, :] + self.kv_day_embedding(src_days)
+        group_tokens = group_tokens + self.kv_group_embedding + source_days.unsqueeze(2)
+        src = group_tokens.flatten(1, 2)
         tgt = tgt + self.q_pos_embedding[:, :tgt_L, :] + self.q_day_embedding(tgt_days)
         memory: torch.Tensor = self.encoder(kv=src)
         output: torch.Tensor = self.decoder(q=tgt, kv=memory)
@@ -630,6 +654,10 @@ class _Transformer(nn.Module):
 
     def enable_lora(self, rank: int) -> int:
         count: int = 0
+        for i, projection in enumerate(self.group_projections):
+            if isinstance(projection, nn.Linear):
+                self.group_projections[i] = LoRALinear(base=projection, rank=rank)
+                count += 1
         count += self.encoder.enable_lora(rank=rank)
         count += self.decoder.enable_lora(rank=rank)
         return count
@@ -782,6 +810,7 @@ class _ScalingBlock(nn.Module):
         transformer_maxlength: int,
         kind: Literal["up", "down", "mid"],
         time_embedding_dim: int,
+        condition_group_dims: tuple[int, ...],
     ):
         super().__init__()
         self.input_dim: int = input_dim
@@ -818,6 +847,7 @@ class _ScalingBlock(nn.Module):
             n_encoder_layers=n_transformer_encoder_layers,
             n_decoder_layers=n_transformer_decoder_layers,
             maxlength=transformer_maxlength,
+            condition_group_dims=condition_group_dims,
         )
         self.spatial_context: nn.Module = _SpatialContext(dim=output_dim) if kind == "mid" else nn.Identity()
         # Scaling block
@@ -922,6 +952,7 @@ class _DownBlock(_ScalingBlock):
         n_attention_heads: int,
         transformer_maxlength: int,
         time_embedding_dim: int,
+        condition_group_dims: tuple[int, ...],
     ):
         super().__init__(
             input_dim=input_dim,
@@ -937,6 +968,7 @@ class _DownBlock(_ScalingBlock):
             transformer_maxlength=transformer_maxlength,
             kind="down",
             time_embedding_dim=time_embedding_dim,
+            condition_group_dims=condition_group_dims,
         )
 
 
@@ -957,6 +989,7 @@ class _UpBlock(_ScalingBlock):
         n_attention_heads: int,
         transformer_maxlength: int,
         time_embedding_dim: int,
+        condition_group_dims: tuple[int, ...],
     ):
         super().__init__(
             input_dim=input_dim + down_output_dim,
@@ -972,6 +1005,7 @@ class _UpBlock(_ScalingBlock):
             transformer_maxlength=transformer_maxlength,
             kind="up",
             time_embedding_dim=time_embedding_dim,
+            condition_group_dims=condition_group_dims,
         )
 
 
@@ -991,6 +1025,7 @@ class _MidBlock(_ScalingBlock):
         n_attention_heads: int,
         transformer_maxlength: int,
         time_embedding_dim: int,
+        condition_group_dims: tuple[int, ...],
     ):
         super().__init__(
             input_dim=input_dim,
@@ -1006,6 +1041,7 @@ class _MidBlock(_ScalingBlock):
             transformer_maxlength=transformer_maxlength,
             kind="mid",
             time_embedding_dim=time_embedding_dim,
+            condition_group_dims=condition_group_dims,
         )
 
 
@@ -1033,9 +1069,8 @@ class Denoiser(_Finetunable, NamedModel, nn.Module):
         transformer_maxlength: int,
         is_finetuning: bool,
         lora_rank: int = 0,
-        history_condition_bias: bool = False,
-        lead_condition_bias: bool = False,
-        coarse_condition_mixing: bool = False,
+        *,
+        condition_group_dims: tuple[int, ...],
     ) -> None:
         super().__init__()
         self.target_dim: int = target_dim
@@ -1059,13 +1094,15 @@ class Denoiser(_Finetunable, NamedModel, nn.Module):
         self.transformer_maxlength: int = transformer_maxlength
         self.is_finetuning: bool = is_finetuning
         self.lora_rank: int = lora_rank
-        self.history_condition_bias: bool = history_condition_bias
-        self.lead_condition_bias: bool = lead_condition_bias
-        self.coarse_condition_mixing: bool = coarse_condition_mixing
+        self.condition_group_dims = tuple(condition_group_dims)
+        if not self.condition_group_dims or any(dim < 1 for dim in self.condition_group_dims):
+            raise ValueError("Condition group dimensions must be positive")
+        if condition_dim != 2 * sum(self.condition_group_dims):
+            raise ValueError(
+                "condition_dim must equal twice the sum of the conditioning VAE latent widths"
+            )
 
-        if (history_condition_bias or lead_condition_bias) and min(
-            n_conv_layers_per_scaling_block, n_conv_layers_per_mid_block,
-        ) < 1:
+        if min(n_conv_layers_per_scaling_block, n_conv_layers_per_mid_block) < 1:
             raise ValueError("Condition bias requires at least one residual block in each injection stage")
 
         assert (
@@ -1115,6 +1152,7 @@ class Denoiser(_Finetunable, NamedModel, nn.Module):
                 n_attention_heads=n_attention_heads,
                 transformer_maxlength=transformer_maxlength,
                 time_embedding_dim=self.time_embedding_dim,
+                condition_group_dims=self.condition_group_dims,
             )
             for i in range(self.n_scaling_blocks)
         ])
@@ -1133,6 +1171,7 @@ class Denoiser(_Finetunable, NamedModel, nn.Module):
                 n_attention_heads=n_attention_heads,
                 transformer_maxlength=transformer_maxlength,
                 time_embedding_dim=self.time_embedding_dim,
+                condition_group_dims=self.condition_group_dims,
             )
             for i in range(self.n_scaling_blocks)
         ])
@@ -1150,6 +1189,7 @@ class Denoiser(_Finetunable, NamedModel, nn.Module):
                 n_attention_heads=n_attention_heads,
                 transformer_maxlength=transformer_maxlength,
                 time_embedding_dim=self.time_embedding_dim,
+                condition_group_dims=self.condition_group_dims,
             )
             for i in range(self.n_mid_blocks)
         ])
@@ -1187,27 +1227,25 @@ class Denoiser(_Finetunable, NamedModel, nn.Module):
                 "timestep, residual, and sampling layers"
             )
 
-        self.history_bias: _ConditionBias | None = (
-            _ConditionBias(3 * condition_dim, down_out_dims[0], mid_out_dims[0])
-            if history_condition_bias else None
+        self.history_bias = _ConditionBias(3 * condition_dim, down_out_dims[0], mid_out_dims[0])
+        self.lead_bias = _LeadConditioning(condition_dim, down_out_dims[0], mid_out_dims[0])
+        self.condition_mixer = nn.Conv2d(
+            condition_dim, condition_dim, kernel_size=3, padding=1,
+            padding_mode="reflect", bias=False,
         )
-        self.lead_bias: _LeadConditioning | None = (
-            _LeadConditioning(condition_dim, down_out_dims[0], mid_out_dims[0])
-            if lead_condition_bias else None
-        )
-        self.condition_mixer: nn.Conv2d | None = None
-        if coarse_condition_mixing:
-            self.condition_mixer = nn.Conv2d(
-                condition_dim, condition_dim, kernel_size=3, padding=1,
-                padding_mode="reflect", bias=False,
+        nn.init.zeros_(self.condition_mixer.weight)
+
+    def validate_condition_latent_dims(self, latent_dims: tuple[int, ...]) -> None:
+        if self.condition_group_dims != latent_dims:
+            raise ValueError(
+                f"Denoiser expects conditioning VAE latent widths {self.condition_group_dims}, "
+                f"got {latent_dims} in context-group order"
             )
-            nn.init.zeros_(self.condition_mixer.weight)
 
     def _adaptation_parameter_ids(self) -> set[int]:
         parameter_ids: set[int] = super()._adaptation_parameter_ids()
         for module in (self.history_bias, self.lead_bias, self.condition_mixer):
-            if module is not None:
-                parameter_ids.update(id(parameter) for parameter in module.parameters())
+            parameter_ids.update(id(parameter) for parameter in module.parameters())
         return parameter_ids
 
     def prepare_conditioning(
@@ -1220,31 +1258,21 @@ class Denoiser(_Finetunable, NamedModel, nn.Module):
         down_size: tuple[int, int] = (self.in_H, self.in_W)
         scale_factor: int = 2 ** self.n_scaling_blocks
         mid_size: tuple[int, int] = (self.in_H // scale_factor, self.in_W // scale_factor)
-        down_bias: torch.Tensor | None = None
-        mid_bias: torch.Tensor | None = None
-        mid_condition: torch.Tensor | None = None
+        summary = torch.cat([
+            condition[:, -days:].mean(dim=1, keepdim=True) for days in (7, 28, 84)
+        ], dim=2)
+        history_down, history_mid = self.history_bias(summary, down_size, mid_size)
 
-        if self.history_bias is not None:
-            summary: torch.Tensor = torch.cat([
-                condition[:, -days:].mean(dim=1, keepdim=True) for days in (7, 28, 84)
-            ], dim=2)
-            down_bias, mid_bias = self.history_bias(summary, down_size, mid_size)
-
-        if self.lead_bias is not None or self.condition_mixer is not None:
-            coarse_condition: torch.Tensor = _resize_condition(condition, mid_size)
-            if self.lead_bias is not None:
-                lead_down: torch.Tensor
-                lead_mid: torch.Tensor
-                lead_down, lead_mid = self.lead_bias(
-                    coarse_condition, condition_days, target_days, down_size, mid_size,
-                )
-                down_bias = lead_down if down_bias is None else down_bias + lead_down
-                mid_bias = lead_mid if mid_bias is None else mid_bias + lead_mid
-            if self.condition_mixer is not None:
-                neighbors: torch.Tensor = self.condition_mixer(coarse_condition.flatten(0, 1))
-                mid_condition = coarse_condition + neighbors.unflatten(0, coarse_condition.shape[:2])
-
-        return PreparedConditioning(down_bias, mid_bias, mid_condition)
+        coarse_condition = _resize_condition(condition, mid_size)
+        lead_down, lead_mid = self.lead_bias(
+            coarse_condition, condition_days, target_days, down_size, mid_size,
+        )
+        neighbors = self.condition_mixer(coarse_condition.flatten(0, 1))
+        return PreparedConditioning(
+            down_bias=history_down + lead_down,
+            mid_bias=history_mid + lead_mid,
+            mid_condition=coarse_condition + neighbors.unflatten(0, coarse_condition.shape[:2]),
+        )
 
     def forward(
         self,
@@ -1298,10 +1326,9 @@ class Denoiser(_Finetunable, NamedModel, nn.Module):
 
         mid_output: torch.Tensor = down_outputs[-1]
         for i in range(self.n_mid_blocks):
-            mid_condition: torch.Tensor | None = prepared_conditioning.mid_condition if i == 0 else None
             mid_output = self.mid_blocks[i](
                 target=mid_output,
-                condition=condition if mid_condition is None else mid_condition,
+                condition=prepared_conditioning.mid_condition if i == 0 else condition,
                 step=block_step, condition_days=condition_days, target_days=target_days,
                 condition_bias=prepared_conditioning.mid_bias if i == 0 else None,
             )

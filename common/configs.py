@@ -377,9 +377,6 @@ class DiffusionConfig(BaseConfig):
         self.transformer_feedforward_dim: int = self._config["transformer_feedforward_dim"]
         self.n_attention_heads: int = self._config["n_attention_heads"]
         self.transformer_maxlength: int = self._config["transformer_maxlength"]
-        self.history_condition_bias: bool = self._config.get("history_condition_bias", False)
-        self.lead_condition_bias: bool = self._config.get("lead_condition_bias", False)
-        self.coarse_condition_mixing: bool = self._config.get("coarse_condition_mixing", False)
         self.train_steps: int = self._config["train_steps"]
         self.inference_steps: int = self._config["inference_steps"]
         self.cosine_offset: float = float(self._config.get("cosine_offset", 0.008))
@@ -419,9 +416,6 @@ class DiffusionConfig(BaseConfig):
             "transformer_feedforward_dim": self.transformer_feedforward_dim,
             "n_attention_heads": self.n_attention_heads,
             "transformer_maxlength": self.transformer_maxlength,
-            "history_condition_bias": self.history_condition_bias,
-            "lead_condition_bias": self.lead_condition_bias,
-            "coarse_condition_mixing": self.coarse_condition_mixing,
             "train_steps": self.train_steps,
             "inference_steps": self.inference_steps,
             "cosine_offset": self.cosine_offset,

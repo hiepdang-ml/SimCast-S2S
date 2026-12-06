@@ -382,10 +382,7 @@ diffusion:
   n_transformer_decoder_layers_per_mid_block: [2, 2]
   transformer_feedforward_dim: 1024
   n_attention_heads: 4
-  transformer_maxlength: 84   # must be >= max(dataset.n_input_days, dataset.n_output_days)
-  history_condition_bias: true  # 7-, 28-, and 84-day means in the residual blocks
-  lead_condition_bias: true  # forecast-day attention over the condition history
-  coarse_condition_mixing: true  # neighboring condition cells in bottleneck attention
+  transformer_maxlength: 420  # at least max(input days * VAE groups, output days)
   # Scheduler configs
   train_steps: 1000
   cosine_offset: 0.008  # standard, should not change
@@ -410,9 +407,9 @@ diffusion:
   vae_hydro_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_hydro_16times/vaehydro21.pt"
   vae_precip_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_precip_4times/vaeprecip36.pt"
 
-  from_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/diffusion_v5/diffusion22.pt"
-  saved_checkpoint_directory: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/diffusion_v5/"
-  target_path: "/scratch/zgp2ps/s2s_results/train_cesm2/diffusion_v5/nsteps100/"
+  from_checkpoint: null
+  saved_checkpoint_directory: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/diffusionv7/"
+  target_path: "/scratch/zgp2ps/s2s_results/train_cesm2/diffusionv7/nsteps100/"
 
 #   # Finetune
 #   vae_wind_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_wind_16times/vaewind21.pt"
@@ -422,6 +419,5 @@ diffusion:
 #   # vae_precip_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/finetune/vae_precip_4times_lora4/vaeprecip2.pt"
 #   vae_precip_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_precip_4times/vaeprecip36.pt"
 
-  # from_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/diffusion_v5/diffusion20.pt"
   # saved_checkpoint_directory: "/scratch/zgp2ps/s2s_checkpoints/finetune/diffusionv5_lora4/"
   # target_path: "/scratch/zgp2ps/s2s_results/finetune/diffusionv5_lora4/nsteps100/"

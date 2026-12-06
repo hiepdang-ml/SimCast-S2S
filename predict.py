@@ -220,6 +220,8 @@ def main(
         print(f"Loading precip_encoder from {model_config.vae_precip_checkpoint}")
         checkpoint_loader = CheckpointLoader(checkpoint_path=model_config.vae_precip_checkpoint.as_posix())
         precip_vae: VAE = checkpoint_loader.load_as(VAE_Precip, scope=globals())
+        condition_vaes = (wind_vae, mass_vae, thermal_vae, hydro_vae, precip_vae)
+        net.validate_condition_latent_dims(tuple(vae.encoder.latent_dim for vae in condition_vaes))
         SimCastS2SPredictor(
             denoiser=net,
             wind_encoder=wind_vae.encoder, mass_encoder=mass_vae.encoder,

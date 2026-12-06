@@ -448,13 +448,7 @@ def main(
         precip_encoder: VAEEncoder = checkpoint_loader.load_as(VAE_Precip, scope=globals()).encoder
 
         condition_encoders = (wind_encoder, mass_encoder, thermal_encoder, hydro_encoder, precip_encoder)
-        expected_condition_dim = 2 * sum(encoder.latent_dim for encoder in condition_encoders)
-        if diffusion_config.condition_dim != expected_condition_dim:
-            raise ValueError(
-                f"Diffusion condition_dim must contain concatenated posterior "
-                f"mu and std channels: expected {expected_condition_dim}, "
-                f"got {diffusion_config.condition_dim}"
-            )
+        condition_latent_dims = tuple(encoder.latent_dim for encoder in condition_encoders)
 
         # Denoiser
         if (checkpoint_path := diffusion_config.from_checkpoint) is not None:
@@ -467,6 +461,7 @@ def main(
                 lora_rank=lora_rank,
             )
             assert isinstance(net, Denoiser)
+            net.validate_condition_latent_dims(condition_latent_dims)
             noise_scheduler = build_noise_scheduler(
                 checkpoint_loader.scheduler_configs["diffusion_schedule"],
             )
@@ -494,9 +489,7 @@ def main(
                 transformer_maxlength=diffusion_config.transformer_maxlength,
                 is_finetuning=False,
                 lora_rank=0,
-                history_condition_bias=diffusion_config.history_condition_bias,
-                lead_condition_bias=diffusion_config.lead_condition_bias,
-                coarse_condition_mixing=diffusion_config.coarse_condition_mixing,
+                condition_group_dims=condition_latent_dims,
             )
             noise_scheduler = build_noise_scheduler(diffusion_config.noise_schedule_config)
         print(f"Training Diffusion with schedule: {noise_scheduler.to_config()}")
