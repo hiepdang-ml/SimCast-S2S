@@ -211,7 +211,6 @@ climatology:
   target_path: "/scratch/zgp2ps/s2s_results/climatology/"
 
 ecmwf-s2s:
-
   groundtruth_path: "/standard/mamalakislab_storage/shared/era5/arrays/"
   prediction_path: /standard/mamalakislab_storage/shared/ecmwfs2s/
   target_path: "/scratch/zgp2ps/s2s_results/ecmwfs2s/"
@@ -331,8 +330,8 @@ vae-hydro:
 
 vae-precip:
 
-  latent_dim: 16
-  hidden_dim: 64
+  latent_dim: 32
+  hidden_dim: 128
   n_scaling_blocks: 3
   n_convstack_layers: 8
   n_convhead_layers: 4
@@ -347,8 +346,8 @@ vae-precip:
   save_frequency: 1
 
   # Train CESM2
-  from_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_precip_4times/vaeprecip36.pt"
-  saved_checkpoint_directory: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_precip_4times/"
+  from_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_precip_2times/vaeprecip15.pt"
+  saved_checkpoint_directory: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_precip_2times/"
   target_path: "/scratch/zgp2ps/s2s_results/train_cesm2/vae_precip_4times/"
 
   # # Train ERA5
@@ -365,8 +364,8 @@ vae-precip:
 
 diffusion:
 
-  target_dim: 16  # fixed, vae-precip.latent_dim
-  condition_dim: 192  # fixed, 2 * sum of all VAE latent dimensions (mu + std)
+  target_dim: 32  # fixed, vae-precip.latent_dim
+  condition_dim: 224  # fixed, 2 * sum of all VAE latent dimensions (mu + std)
   # Denoiser configurations
   down_out_dims: [128, 256]
   mid_out_dims: [256, 256]
@@ -383,45 +382,44 @@ diffusion:
   transformer_feedforward_dim: 1024
   n_attention_heads: 4
   transformer_maxlength: 84   # must be >= max(dataset.n_input_days, dataset.n_output_days)
-  history_condition_bias: true  # 7-, 28-, and 84-day means in the residual blocks
-  lead_condition_bias: true  # forecast-day attention over the condition history
-  coarse_condition_mixing: true  # neighboring condition cells in bottleneck attention
   # Scheduler configs
   train_steps: 1000
   cosine_offset: 0.008  # standard, should not change
   # Sampling
   eta: 0.
-  inference_steps: 100
+  inference_steps: 500
   ensemble_size: 100
   # Training
-  learning_rate: 5e-4
-  temporal_loss_weight: 1.
-  train_batch_size: 4
-  val_batch_size: 4
+  learning_rate: 1e-5
+  temporal_loss_weight: 0.
+  train_batch_size: 8
+  val_batch_size: 8
   n_epochs: 1000
   patience: 50
   tolerance: 0.
   save_frequency: 1
 
-  # Train CESM2
-  vae_wind_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_wind_16times/vaewind21.pt"
-  vae_mass_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_mass_16times/vaemass24.pt"
-  vae_thermal_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_thermal_16times/vaethermal4.pt"
-  vae_hydro_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_hydro_16times/vaehydro21.pt"
-  vae_precip_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_precip_4times/vaeprecip36.pt"
-
-  from_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/diffusion_v5/diffusion22.pt"
-  saved_checkpoint_directory: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/diffusion_v5/"
-  target_path: "/scratch/zgp2ps/s2s_results/train_cesm2/diffusion_v5/nsteps100/"
-
-#   # Finetune
+#   # Train CESM2
 #   vae_wind_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_wind_16times/vaewind21.pt"
 #   vae_mass_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_mass_16times/vaemass24.pt"
 #   vae_thermal_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_thermal_16times/vaethermal4.pt"
 #   vae_hydro_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_hydro_16times/vaehydro21.pt"
-#   # vae_precip_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/finetune/vae_precip_4times_lora4/vaeprecip2.pt"
-#   vae_precip_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_precip_4times/vaeprecip36.pt"
+#   # vae_precip_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_precip_4times/vaeprecip36.pt"
+#   vae_precip_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_precip_2times/vaeprecip15.pt"
+# 
+#   # from_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/diffusion_v5/diffusion20.pt"
+#   from_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/diffusion_v5.1/diffusion15.pt"
+#   saved_checkpoint_directory: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/diffusion_v5.1/"
+#   target_path: "/scratch/zgp2ps/s2s_results/train_cesm2/diffusion_v5.1/nsteps100/"
 
-  # from_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/diffusion_v5/diffusion20.pt"
-  # saved_checkpoint_directory: "/scratch/zgp2ps/s2s_checkpoints/finetune/diffusionv5_lora4/"
-  # target_path: "/scratch/zgp2ps/s2s_results/finetune/diffusionv5_lora4/nsteps100/"
+  # Finetune
+  vae_wind_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_wind_16times/vaewind21.pt"
+  vae_mass_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_mass_16times/vaemass24.pt"
+  vae_thermal_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_thermal_16times/vaethermal4.pt"
+  vae_hydro_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_hydro_16times/vaehydro21.pt"
+  vae_precip_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_precip_2times/vaeprecip15.pt"
+
+  # from_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/diffusion_v5.1/diffusion15.pt"
+  from_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/finetune/diffusion_v5.1_lora8/diffusion22.pt"
+  saved_checkpoint_directory: "/scratch/zgp2ps/s2s_checkpoints/finetune/diffusion_v5.1_lora8/"
+  target_path: "/scratch/zgp2ps/s2s_results/finetune/diffusion_v5.1_lora8/nsteps200/"

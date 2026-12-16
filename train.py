@@ -10,7 +10,7 @@ from common.configs import DatasetName, MetaData, CNNConfig, UnetConfig, VAEConf
 from models.baselines import CNN, UNet
 from models.simcasts2s import (
     VAE_Wind, VAE_Mass, VAE_Thermal, VAE_Hydro, VAE_Precip, VAEEncoder, Denoiser,
-    build_noise_scheduler,
+    CosineNoiseScheduler,
 )
 
 
@@ -467,8 +467,9 @@ def main(
                 lora_rank=lora_rank,
             )
             assert isinstance(net, Denoiser)
-            noise_scheduler = build_noise_scheduler(
-                checkpoint_loader.scheduler_configs["diffusion_schedule"],
+            schedule = checkpoint_loader.scheduler_configs["diffusion_schedule"]
+            noise_scheduler = CosineNoiseScheduler(
+                n_steps=schedule["train_steps"], cosine_offset=schedule["cosine_offset"],
             )
         else:
             print(f"Training Denoiser from scratch with: {diffusion_config.to_dict()}")
@@ -494,11 +495,10 @@ def main(
                 transformer_maxlength=diffusion_config.transformer_maxlength,
                 is_finetuning=False,
                 lora_rank=0,
-                history_condition_bias=diffusion_config.history_condition_bias,
-                lead_condition_bias=diffusion_config.lead_condition_bias,
-                coarse_condition_mixing=diffusion_config.coarse_condition_mixing,
             )
-            noise_scheduler = build_noise_scheduler(diffusion_config.noise_schedule_config)
+            noise_scheduler = CosineNoiseScheduler(
+                n_steps=diffusion_config.train_steps, cosine_offset=diffusion_config.cosine_offset,
+            )
         print(f"Training Diffusion with schedule: {noise_scheduler.to_config()}")
 
         if is_finetuning:

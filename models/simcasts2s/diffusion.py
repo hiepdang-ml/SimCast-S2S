@@ -39,13 +39,6 @@ class CosineNoiseScheduler(nn.Module):
         }
 
 
-def build_noise_scheduler(config: dict[str, Any]) -> CosineNoiseScheduler:
-    """Build the cosine schedule from configuration or saved schedule metadata."""
-    return CosineNoiseScheduler(
-        n_steps=config["train_steps"], cosine_offset=config["cosine_offset"],
-    )
-
-
 class _Finetunable:
 
     down_blocks: nn.ModuleList
@@ -135,12 +128,40 @@ class _SinusoidEmbedding(nn.Module):
         return sinusoid
 
 
-def _group_count(channels: int, maximum: int = 32) -> int:
-    """Return the largest useful GroupNorm group count for ``channels``."""
-    for groups in range(min(maximum, channels), 0, -1):
-        if channels % groups == 0:
-            return groups
-    raise RuntimeError(f"Unable to choose GroupNorm groups for {channels=}")
+class _DayOfYearEmbedding(nn.Module):
+    """Embed the seasonal cycle on the dataset's 365-day calendar."""
+
+    def __init__(self, embedding_dim: int) -> None:
+        super().__init__()
+        harmonics = torch.arange(1, 9, dtype=torch.float32)
+        self.register_buffer("frequencies", 2 * torch.pi * harmonics / 365, persistent=False)
+        self.frequencies: torch.Tensor
+        self.projection = nn.Linear(2 * harmonics.numel(), embedding_dim, bias=False)
+
+    def forward(self, days: torch.Tensor) -> torch.Tensor:
+        phase = days.remainder(365).float().unsqueeze(-1) * self.frequencies.float()
+        features = torch.cat((phase.sin(), phase.cos()), dim=-1)
+        return self.projection(features.to(self.projection.weight.dtype))
+
+
+class _GridPadding(nn.Sequential):
+    """Wrap longitude and reflect latitude when padding a convolutional grid."""
+
+    def __init__(self, *, reflect_latitude: bool = True) -> None:
+        super().__init__(nn.CircularPad2d((1, 1, 0, 0)))
+        if reflect_latitude:
+            self.append(nn.ReflectionPad2d((0, 0, 1, 1)))
+
+
+class _GroupNorm(nn.GroupNorm):
+    """Use the largest channel-divisible group count up to 32."""
+
+    def __init__(self, channels: int) -> None:
+        group_counts = range(min(32, channels), 0, -1)
+        groups = next((count for count in group_counts if channels % count == 0), None)
+        if groups is None:
+            raise RuntimeError(f"Unable to choose GroupNorm groups for {channels=}")
+        super().__init__(num_groups=groups, num_channels=channels)
 
 
 class _ResidualConvBlock(nn.Module):
@@ -152,23 +173,20 @@ class _ResidualConvBlock(nn.Module):
         self.output_dim: int = output_dim
         self.time_embedding_dim: int = time_embedding_dim
 
-        self.norm1 = nn.GroupNorm(
-            num_groups=_group_count(input_dim), num_channels=input_dim,
-        )
+        self.padding = _GridPadding()
+        self.norm1 = _GroupNorm(input_dim)
         self.conv1 = nn.Conv2d(
             in_channels=input_dim, out_channels=output_dim,
-            kernel_size=3, padding=1, padding_mode="reflect",
+            kernel_size=3,
         )
-        self.norm2 = nn.GroupNorm(
-            num_groups=_group_count(output_dim), num_channels=output_dim,
-        )
+        self.norm2 = _GroupNorm(output_dim)
         self.time_projection = nn.Sequential(
             nn.SiLU(),
             nn.Linear(time_embedding_dim, 2 * output_dim),
         )
         self.conv2 = nn.Conv2d(
             in_channels=output_dim, out_channels=output_dim,
-            kernel_size=3, padding=1, padding_mode="reflect",
+            kernel_size=3,
         )
         self.residual_projection: nn.Module
         if input_dim == output_dim:
@@ -190,7 +208,7 @@ class _ResidualConvBlock(nn.Module):
 
         flat_input = input.flatten(0, 1)
         residual = self.residual_projection(flat_input)
-        output = self.conv1(F.silu(self.norm1(flat_input)))
+        output = self.conv1(self.padding(F.silu(self.norm1(flat_input))))
         output = self.norm2(output)
 
         scale, shift = self.time_projection(time_embedding).chunk(2, dim=1)
@@ -202,7 +220,7 @@ class _ResidualConvBlock(nn.Module):
             assert condition_bias.shape[0] == N and condition_bias.shape[1] in (1, T)
             assert condition_bias.shape[2:] == (self.output_dim, H, W)
             output = output + condition_bias
-        output = self.conv2(F.silu(output.flatten(0, 1)))
+        output = self.conv2(self.padding(F.silu(output.flatten(0, 1))))
         output = output + residual
         assert output.shape == (N * T, self.output_dim, H, W)
         return output.reshape(N, T, self.output_dim, H, W)
@@ -301,32 +319,68 @@ class _MultiheadAttention(nn.Module):
         return count
 
 
-def _resize_condition(condition: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
-    if condition.shape[-2:] == size:
-        return condition
-    resized: torch.Tensor = F.interpolate(condition.flatten(0, 1), size=size, mode="bilinear")
-    return resized.unflatten(0, condition.shape[:2])
+class _ConditionPool(nn.Module):
+    """Learn one spatial averaging kernel per latent channel."""
+
+    def __init__(self, n_channels: int, factor: int) -> None:
+        super().__init__()
+        self.n_channels = n_channels
+        self.factor = factor
+        self.logits = nn.Parameter(torch.zeros(n_channels, factor ** 2))
+
+    def forward(self, condition: torch.Tensor) -> torch.Tensor:
+        _, _, n_channels, _, _ = condition.shape
+        assert self.n_channels == n_channels
+        weights: torch.Tensor = self.logits.softmax(dim=-1).reshape(self.n_channels, 1, self.factor, self.factor)
+        pooled: torch.Tensor = F.conv2d(condition.flatten(0, 1), weights, stride=self.factor, groups=self.n_channels)
+        return pooled.unflatten(0, condition.shape[:2])
+
+
+class _SpatialHistoryAttention(nn.Module):
+    """Mix all coarse locations within each history day."""
+
+    def __init__(
+        self, condition_dim: int, model_dim: int, n_heads: int, resolution: tuple[int, int],
+    ) -> None:
+        super().__init__()
+        self.resolution = resolution
+        height, width = resolution
+        self.input_projection = nn.Linear(condition_dim, model_dim)
+        self.norm = nn.LayerNorm(model_dim)
+        self.position_embedding = nn.Parameter(torch.randn(1, height * width, model_dim) * 0.02)
+        self.attention = _MultiheadAttention(model_dim, n_heads)
+        self.output_projection = nn.Linear(model_dim, condition_dim, bias=False)
+        nn.init.zeros_(self.output_projection.weight)
+
+    def forward(self, condition: torch.Tensor) -> torch.Tensor:
+        batch_size, n_days, channels, height, width = condition.shape
+        assert (height, width) == self.resolution
+        tokens = condition.permute(0, 1, 3, 4, 2).reshape(batch_size * n_days, height * width, channels)
+        features = self.norm(self.input_projection(tokens))
+        positioned_features = features + self.position_embedding
+        context = self.attention(query=positioned_features, key=positioned_features, value=features)
+        update = self.output_projection(context).reshape(batch_size, n_days, height, width, channels)
+        return condition + update.permute(0, 1, 4, 2, 3)
 
 
 class _ConditionBias(nn.Module):
     def __init__(self, input_dim: int, down_dim: int, mid_dim: int) -> None:
         super().__init__()
+        self.input_dim: int = input_dim
+        self.down_dim: int = down_dim
         self.down_projection: nn.Conv2d = nn.Conv2d(input_dim, down_dim, kernel_size=1, bias=False)
         self.mid_projection: nn.Conv2d = nn.Conv2d(input_dim, mid_dim, kernel_size=1, bias=False)
         nn.init.zeros_(self.down_projection.weight)
         nn.init.zeros_(self.mid_projection.weight)
 
     def forward(
-        self,
-        condition: torch.Tensor,
-        down_size: tuple[int, int],
-        mid_size: tuple[int, int],
+        self, down_condition: torch.Tensor, mid_condition: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        down: torch.Tensor = _resize_condition(condition, down_size).flatten(0, 1)
-        mid: torch.Tensor = _resize_condition(condition, mid_size).flatten(0, 1)
+        down: torch.Tensor = self.down_projection(down_condition.flatten(0, 1))
+        mid: torch.Tensor = self.mid_projection(mid_condition.flatten(0, 1))
         return (
-            self.down_projection(down).unflatten(0, condition.shape[:2]),
-            self.mid_projection(mid).unflatten(0, condition.shape[:2]),
+            down.unflatten(0, down_condition.shape[:2]),
+            mid.unflatten(0, mid_condition.shape[:2]),
         )
 
 
@@ -336,11 +390,13 @@ class _LeadConditioning(nn.Module):
     def __init__(self, condition_dim: int, down_dim: int, mid_dim: int) -> None:
         super().__init__()
         embedding_dim: int = 32
-        self.day_embedding: _SinusoidEmbedding = _SinusoidEmbedding(embedding_dim)
+        self.day_embedding = _DayOfYearEmbedding(embedding_dim)
+        self.lead_embedding = _SinusoidEmbedding(embedding_dim)
         self.history_projection: nn.Linear = nn.Linear(condition_dim, embedding_dim)
         self.query_projection: nn.Linear = nn.Linear(2 * embedding_dim, embedding_dim)
         self.attention: _MultiheadAttention = _MultiheadAttention(embedding_dim, n_heads=4)
         self.bias_projection: _ConditionBias = _ConditionBias(embedding_dim, down_dim, mid_dim)
+        self.longitude_padding = _GridPadding(reflect_latitude=False)
 
     def forward(
         self,
@@ -348,7 +404,6 @@ class _LeadConditioning(nn.Module):
         condition_days: torch.Tensor,
         target_days: torch.Tensor,
         down_size: tuple[int, int],
-        mid_size: tuple[int, int],
     ) -> tuple[torch.Tensor, torch.Tensor]:
         batch, history_length, _, H, W = condition.shape
         target_length: int = target_days.shape[1]
@@ -357,20 +412,36 @@ class _LeadConditioning(nn.Module):
         keys: torch.Tensor = values + self.day_embedding(condition_days)[:, None]
 
         leads: torch.Tensor = torch.arange(1, target_length + 1, device=target_days.device)
-        lead_embedding: torch.Tensor = self.day_embedding(leads.expand_as(target_days))
+        lead_embedding: torch.Tensor = self.lead_embedding(leads.expand_as(target_days))
         queries: torch.Tensor = self.query_projection(
             torch.cat([lead_embedding, self.day_embedding(target_days)], dim=-1)
         )
         queries = queries[:, None].expand(-1, H * W, -1, -1)
         context: torch.Tensor = self.attention(queries.flatten(0, 1), keys.flatten(0, 1), values.flatten(0, 1))
         context = context.reshape(batch, H, W, target_length, -1).permute(0, 3, 4, 1, 2)
-        return self.bias_projection(context, down_size, mid_size)
+        longitude_scale, remainder = divmod(down_size[1], W)
+        assert longitude_scale >= 1 and remainder == 0
+        down_context = F.interpolate(
+            self.longitude_padding(context.flatten(0, 1)),
+            size=(down_size[0], down_size[1] + 2 * longitude_scale),
+            mode="bilinear",
+            align_corners=False,
+        )[..., longitude_scale:-longitude_scale]
+        return self.bias_projection(down_context.unflatten(0, context.shape[:2]), context)
+
+
+class _EncodedHistory(NamedTuple):
+    down: tuple[torch.Tensor, ...]
+    mid: tuple[torch.Tensor, ...]
+    up: tuple[torch.Tensor, ...]
 
 
 class PreparedConditioning(NamedTuple):
-    down_bias: torch.Tensor | None
-    mid_bias: torch.Tensor | None
-    mid_condition: torch.Tensor | None
+    condition_by_scale: tuple[torch.Tensor, ...]
+    down_bias: torch.Tensor
+    mid_bias: torch.Tensor
+    first_mid_condition: torch.Tensor
+    encoded_history: _EncodedHistory | None = None
 
 
 class _TransformerEncoderLayer(nn.Module):
@@ -574,6 +645,7 @@ class _TransformerDecoder(nn.Module):
 
 
 class _Transformer(nn.Module):
+
     def __init__(self,
         q_dim: int, kv_dim: int, model_dim: int,
         n_heads: int, feedforward_dim: int,
@@ -601,29 +673,24 @@ class _Transformer(nn.Module):
         )
         self.kv_pos_embedding = nn.Parameter(torch.randn(1, maxlength, kv_dim) * 0.02)
         self.q_pos_embedding = nn.Parameter(torch.randn(1, maxlength, q_dim) * 0.02)
-        self.kv_day_embedding = _SinusoidEmbedding(embedding_dim=kv_dim)
-        self.q_day_embedding = _SinusoidEmbedding(embedding_dim=q_dim)
+        self.kv_day_embedding = _DayOfYearEmbedding(embedding_dim=kv_dim)
+        self.q_day_embedding = _DayOfYearEmbedding(embedding_dim=q_dim)
 
-    def forward(
-        self,
-        src: torch.Tensor,
-        tgt: torch.Tensor,
-        src_days: torch.Tensor,
-        tgt_days: torch.Tensor,
-    ) -> torch.Tensor:
+    def encode_history(self, src: torch.Tensor, src_days: torch.Tensor) -> torch.Tensor:
         src_N, src_L, src_D = src.shape
-        tgt_N, tgt_L, tgt_D = tgt.shape
-        src_day_N, src_day_L = src_days.shape
-        tgt_day_N, tgt_day_L = tgt_days.shape
         assert src_D == self.kv_dim
-        assert tgt_D == self.q_dim
-        assert src_N == tgt_N == src_day_N == tgt_day_N
-        assert src_L == src_day_L
-        assert tgt_L == tgt_day_L
-        assert src_L <= self.maxlength and tgt_L <= self.maxlength
+        assert src_days.shape == (src_N, src_L)
+        assert src_L <= self.maxlength
         src = src + self.kv_pos_embedding[:, :src_L, :] + self.kv_day_embedding(src_days)
+        return self.encoder(kv=src)
+
+    def forward(self, tgt: torch.Tensor, tgt_days: torch.Tensor, memory: torch.Tensor) -> torch.Tensor:
+        tgt_N, tgt_L, tgt_D = tgt.shape
+        assert tgt_D == self.q_dim
+        assert tgt_days.shape == (tgt_N, tgt_L)
+        assert tgt_L <= self.maxlength
+        assert memory.shape[0] == tgt_N
         tgt = tgt + self.q_pos_embedding[:, :tgt_L, :] + self.q_day_embedding(tgt_days)
-        memory: torch.Tensor = self.encoder(kv=src)
         output: torch.Tensor = self.decoder(q=tgt, kv=memory)
         assert output.shape == (tgt_N, tgt_L, tgt_D)
         return output
@@ -642,13 +709,14 @@ class _DownSample(nn.Module):
         self.input_dim: int = input_dim
         self.output_dim: int = output_dim
         assert output_dim % 2 == 0
+        self.padding = _GridPadding()
 
         # Downsampling using Conv
         self.conv2d: nn.Module = nn.Sequential(
             nn.Conv2d(in_channels=input_dim, out_channels=input_dim, kernel_size=1),
             nn.Conv2d(
                 in_channels=input_dim, out_channels=output_dim // 2,
-                kernel_size=4, stride=2, padding=1, padding_mode="reflect",
+                kernel_size=4, stride=2,
             ),
         )
         # Downsampling using MaxPool
@@ -664,7 +732,7 @@ class _DownSample(nn.Module):
         N, T, E, H, W = input.shape
         assert E == self.input_dim, f"input_dim={E} vs. self.input_dim={self.input_dim}"
         output: torch.Tensor = input.flatten(0, 1)
-        output = torch.cat([self.conv2d(output), self.maxpool2d(output)], dim=1)
+        output = torch.cat([self.conv2d(self.padding(output)), self.maxpool2d(output)], dim=1)
         assert output.shape == (N * T, self.output_dim, H // 2, W // 2)
         return output.reshape(N, T, self.output_dim, H // 2, W // 2)
 
@@ -686,6 +754,7 @@ class _UpSample(nn.Module):
         self.input_dim: int = input_dim
         self.output_dim: int = output_dim
         assert output_dim % 2 == 0
+        self.longitude_padding = _GridPadding(reflect_latitude=False)
 
         # Upsampling using ConvTranspose
         self.convtranspose2d: nn.Module = nn.Sequential(
@@ -694,15 +763,18 @@ class _UpSample(nn.Module):
         )
         # Upsampling using Upsample
         self.up2d: nn.Module = nn.Sequential(
-            nn.Upsample(scale_factor=2, mode="bilinear"),
+            nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False),
             nn.Conv2d(in_channels=input_dim, out_channels=output_dim // 2, kernel_size=1, stride=1, padding=0),
         )
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         N, T, E, H, W = input.shape
         assert E == self.input_dim, f"input_dim={E} vs. self.input_dim={self.input_dim}"
-        output: torch.Tensor = input.flatten(0, 1)
-        output = torch.cat([self.convtranspose2d(output), self.up2d(output)], dim=1)
+        padded = self.longitude_padding(input.flatten(0, 1))
+        # Upsampling doubles the width of each wrapped column.
+        transposed = self.convtranspose2d(padded)[..., 2:-2]
+        interpolated = self.up2d(padded)[..., 2:-2]
+        output = torch.cat([transposed, interpolated], dim=1)
         assert output.shape == (N * T, self.output_dim, H * 2, W * 2)
         return output.reshape(N, T, self.output_dim, H * 2, W * 2)
 
@@ -839,6 +911,12 @@ class _ScalingBlock(nn.Module):
         else:
             raise ValueError("Invalid type for _ScalingBlock, must be either 'up' or 'down' or 'mid'")
 
+    def encode_history(self, condition: torch.Tensor, condition_days: torch.Tensor) -> torch.Tensor:
+        batch_size, length, channels, height, width = condition.shape
+        history: torch.Tensor = condition.permute(0, 3, 4, 1, 2).reshape(batch_size * height * width, length, channels)
+        days: torch.Tensor = condition_days[:, None, None, :].expand(batch_size, height, width, length)
+        return self.transfomer.encode_history(history, days.reshape(batch_size * height * width, length))
+
     def forward(
         self,
         target: torch.Tensor,
@@ -848,7 +926,9 @@ class _ScalingBlock(nn.Module):
         target_days: torch.Tensor,
         *,
         condition_bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        return_pre_scale: bool = False,
+        encoded_history: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         condition_N, condition_L, condition_D, condition_H, condition_W = condition.shape
         assert condition_D == self.condition_dim
         target_N, target_T, target_D, target_H, target_W = target.shape
@@ -860,7 +940,7 @@ class _ScalingBlock(nn.Module):
         assert target_N == condition_N == step_N == condition_days_N == target_days_N
         assert condition_days_L == condition_L
         assert target_days_L == target_T
-        condition = _resize_condition(condition, (target_H, target_W))
+        assert (condition_H, condition_W) == (target_H, target_W)
 
         assert step_D == self.time_embedding_dim
         for i, block in enumerate(self.target_residual_blocks):
@@ -872,17 +952,14 @@ class _ScalingBlock(nn.Module):
         # Time-only transformer: each spatial location has its own sequence.
         target = target.permute(0, 3, 4, 1, 2).contiguous()
         target = target.reshape(target_N * target_H * target_W, target_T, self.output_dim)
-        condition = condition.permute(0, 3, 4, 1, 2).contiguous()
-        condition = condition.reshape(target_N * target_H * target_W, condition_L, self.condition_dim)
-        expanded_condition_days = condition_days[:, None, None, :].expand(
-            condition_N, target_H, target_W, condition_L
-        ).reshape(condition_N * target_H * target_W, condition_L)
         expanded_target_days = target_days[:, None, None, :].expand(
             target_N, target_H, target_W, target_T
         ).reshape(target_N * target_H * target_W, target_T)
+        if encoded_history is None:
+            encoded_history = self.encode_history(condition, condition_days)
+        assert encoded_history.shape == (target.shape[0], condition_L, self.transformer_model_dim)
         conditioned_target: torch.Tensor = self.transfomer(
-            src=condition, tgt=target,
-            src_days=expanded_condition_days, tgt_days=expanded_target_days,
+            tgt=target, tgt_days=expanded_target_days, memory=encoded_history,
         )
         assert conditioned_target.shape == target.shape == (target_N * target_H * target_W, target_T, self.output_dim)
         output = conditioned_target
@@ -892,8 +969,10 @@ class _ScalingBlock(nn.Module):
         output = self.spatial_context(output)
 
         # Scaling
-        output = self.scaling_block(output)
-        return output.reshape(target_N, target_T, self.output_dim, self.out_H, self.out_W)
+        scaled = self.scaling_block(output).reshape(target_N, target_T, self.output_dim, self.out_H, self.out_W)
+        if return_pre_scale:
+            return scaled, output
+        return scaled
 
     def enable_lora(self, rank: int) -> int:
         count = self.transfomer.enable_lora(rank=rank)
@@ -1033,9 +1112,6 @@ class Denoiser(_Finetunable, NamedModel, nn.Module):
         transformer_maxlength: int,
         is_finetuning: bool,
         lora_rank: int = 0,
-        history_condition_bias: bool = False,
-        lead_condition_bias: bool = False,
-        coarse_condition_mixing: bool = False,
     ) -> None:
         super().__init__()
         self.target_dim: int = target_dim
@@ -1059,14 +1135,9 @@ class Denoiser(_Finetunable, NamedModel, nn.Module):
         self.transformer_maxlength: int = transformer_maxlength
         self.is_finetuning: bool = is_finetuning
         self.lora_rank: int = lora_rank
-        self.history_condition_bias: bool = history_condition_bias
-        self.lead_condition_bias: bool = lead_condition_bias
-        self.coarse_condition_mixing: bool = coarse_condition_mixing
 
-        if (history_condition_bias or lead_condition_bias) and min(
-            n_conv_layers_per_scaling_block, n_conv_layers_per_mid_block,
-        ) < 1:
-            raise ValueError("Condition bias requires at least one residual block in each injection stage")
+        if min(n_conv_layers_per_scaling_block, n_conv_layers_per_mid_block) < 1:
+            raise ValueError("Lead conditioning requires at least one residual block in each injection stage")
 
         assert (
             len(down_transformer_model_dims)
@@ -1087,6 +1158,10 @@ class Denoiser(_Finetunable, NamedModel, nn.Module):
 
         self.n_scaling_blocks: int = len(down_out_dims)
         self.n_mid_blocks: int = len(mid_out_dims)
+        self.condition_pools = nn.ModuleList([
+            _ConditionPool(condition_dim, factor=2 ** scale)
+            for scale in range(1, self.n_scaling_blocks + 1)
+        ])
         self.time_embedding_dim: int = max(
             down_out_dims + mid_out_dims + up_out_dims
         )
@@ -1154,10 +1229,7 @@ class Denoiser(_Finetunable, NamedModel, nn.Module):
             for i in range(self.n_mid_blocks)
         ])
         self.head = nn.Sequential(
-            nn.GroupNorm(
-                num_groups=_group_count(self.up_out_dims[-1]),
-                num_channels=self.up_out_dims[-1],
-            ),
+            _GroupNorm(self.up_out_dims[-1]),
             nn.SiLU(),
             nn.Conv2d(
                 in_channels=self.up_out_dims[-1],
@@ -1187,27 +1259,27 @@ class Denoiser(_Finetunable, NamedModel, nn.Module):
                 "timestep, residual, and sampling layers"
             )
 
-        self.history_bias: _ConditionBias | None = (
-            _ConditionBias(3 * condition_dim, down_out_dims[0], mid_out_dims[0])
-            if history_condition_bias else None
+        coarse_factor = 2 ** self.n_scaling_blocks
+        self.spatial_history_attention = _SpatialHistoryAttention(
+            condition_dim, mid_transformer_model_dims[0], n_attention_heads,
+            (in_H // coarse_factor, in_W // coarse_factor),
         )
-        self.lead_bias: _LeadConditioning | None = (
-            _LeadConditioning(condition_dim, down_out_dims[0], mid_out_dims[0])
-            if lead_condition_bias else None
+        self.lead_bias = _LeadConditioning(condition_dim, down_out_dims[0], mid_out_dims[0])
+        self.condition_padding = _GridPadding()
+        self.condition_mixer = nn.Conv2d(
+            condition_dim, condition_dim, kernel_size=3, bias=False,
         )
-        self.condition_mixer: nn.Conv2d | None = None
-        if coarse_condition_mixing:
-            self.condition_mixer = nn.Conv2d(
-                condition_dim, condition_dim, kernel_size=3, padding=1,
-                padding_mode="reflect", bias=False,
-            )
-            nn.init.zeros_(self.condition_mixer.weight)
+        nn.init.zeros_(self.condition_mixer.weight)
+        self.full_resolution_skip = nn.Conv2d(down_out_dims[0], up_out_dims[-1], kernel_size=1, bias=False)
+        nn.init.zeros_(self.full_resolution_skip.weight)
 
     def _adaptation_parameter_ids(self) -> set[int]:
         parameter_ids: set[int] = super()._adaptation_parameter_ids()
-        for module in (self.history_bias, self.lead_bias, self.condition_mixer):
-            if module is not None:
-                parameter_ids.update(id(parameter) for parameter in module.parameters())
+        for module in (
+            self.condition_pools, self.spatial_history_attention, self.lead_bias,
+            self.condition_mixer, self.full_resolution_skip,
+        ):
+            parameter_ids.update(id(parameter) for parameter in module.parameters())
         return parameter_ids
 
     def prepare_conditioning(
@@ -1215,36 +1287,38 @@ class Denoiser(_Finetunable, NamedModel, nn.Module):
         condition: torch.Tensor,
         condition_days: torch.Tensor,
         target_days: torch.Tensor,
+        *,
+        cache_history: bool = False,
     ) -> PreparedConditioning:
-        """Compute the additional conditioning features for one forecast batch."""
-        down_size: tuple[int, int] = (self.in_H, self.in_W)
-        scale_factor: int = 2 ** self.n_scaling_blocks
-        mid_size: tuple[int, int] = (self.in_H // scale_factor, self.in_W // scale_factor)
-        down_bias: torch.Tensor | None = None
-        mid_bias: torch.Tensor | None = None
-        mid_condition: torch.Tensor | None = None
+        """Prepare conditioning for a batch and optionally encode history for repeated sampling."""
+        condition_by_scale = (condition, *(pool(condition) for pool in self.condition_pools))
+        coarse_condition = self.spatial_history_attention(condition_by_scale[-1])
+        condition_by_scale = (*condition_by_scale[:-1], coarse_condition)
+        down_bias, mid_bias = self.lead_bias(
+            coarse_condition, condition_days, target_days, (self.in_H, self.in_W),
+        )
+        neighbors = self.condition_mixer(self.condition_padding(coarse_condition.flatten(0, 1)))
+        first_mid_condition = coarse_condition + neighbors.unflatten(0, coarse_condition.shape[:2])
 
-        if self.history_bias is not None:
-            summary: torch.Tensor = torch.cat([
-                condition[:, -days:].mean(dim=1, keepdim=True) for days in (7, 28, 84)
-            ], dim=2)
-            down_bias, mid_bias = self.history_bias(summary, down_size, mid_size)
-
-        if self.lead_bias is not None or self.condition_mixer is not None:
-            coarse_condition: torch.Tensor = _resize_condition(condition, mid_size)
-            if self.lead_bias is not None:
-                lead_down: torch.Tensor
-                lead_mid: torch.Tensor
-                lead_down, lead_mid = self.lead_bias(
-                    coarse_condition, condition_days, target_days, down_size, mid_size,
-                )
-                down_bias = lead_down if down_bias is None else down_bias + lead_down
-                mid_bias = lead_mid if mid_bias is None else mid_bias + lead_mid
-            if self.condition_mixer is not None:
-                neighbors: torch.Tensor = self.condition_mixer(coarse_condition.flatten(0, 1))
-                mid_condition = coarse_condition + neighbors.unflatten(0, coarse_condition.shape[:2])
-
-        return PreparedConditioning(down_bias, mid_bias, mid_condition)
+        encoded_history: _EncodedHistory | None = None
+        if cache_history:
+            encoded_history = _EncodedHistory(
+                down=tuple(
+                    cast(_DownBlock, block).encode_history(condition_by_scale[i], condition_days)
+                    for i, block in enumerate(self.down_blocks)
+                ),
+                mid=tuple(
+                    cast(_MidBlock, block).encode_history(
+                        first_mid_condition if i == 0 else coarse_condition, condition_days,
+                    )
+                    for i, block in enumerate(self.mid_blocks)
+                ),
+                up=tuple(
+                    cast(_UpBlock, block).encode_history(condition_by_scale[-i - 1], condition_days)
+                    for i, block in enumerate(self.up_blocks)
+                ),
+            )
+        return PreparedConditioning(condition_by_scale, down_bias, mid_bias, first_mid_condition, encoded_history)
 
     def forward(
         self,
@@ -1281,29 +1355,44 @@ class Denoiser(_Finetunable, NamedModel, nn.Module):
         )
         if prepared_conditioning is None:
             prepared_conditioning = self.prepare_conditioning(condition, condition_days, target_days)
+        condition_by_scale = prepared_conditioning.condition_by_scale
+        down_history: tuple[torch.Tensor | None, ...]
+        mid_history: tuple[torch.Tensor | None, ...]
+        up_history: tuple[torch.Tensor | None, ...]
+        if prepared_conditioning.encoded_history is None:
+            down_history = up_history = (None,) * self.n_scaling_blocks
+            mid_history = (None,) * self.n_mid_blocks
+        else:
+            down_history, mid_history, up_history = prepared_conditioning.encoded_history
 
         # UNet
-        down_input: torch.Tensor = target
-        down_outputs: list[torch.Tensor] = []
-        for i in range(self.n_scaling_blocks):
-            down_outputs.append(
-                self.down_blocks[i](
-                    target=down_input,
-                    condition=condition,
-                    step=block_step, condition_days=condition_days, target_days=target_days,
-                    condition_bias=prepared_conditioning.down_bias if i == 0 else None,
-                )
+        down_input, full_resolution_features = self.down_blocks[0](
+            target=target,
+            condition=condition_by_scale[0],
+            step=block_step, condition_days=condition_days, target_days=target_days,
+            condition_bias=prepared_conditioning.down_bias,
+            return_pre_scale=True,
+            encoded_history=down_history[0],
+        )
+        down_outputs: list[torch.Tensor] = [down_input]
+        for i in range(1, self.n_scaling_blocks):
+            down_input = self.down_blocks[i](
+                target=down_input,
+                condition=condition_by_scale[i],
+                step=block_step, condition_days=condition_days, target_days=target_days,
+                encoded_history=down_history[i],
             )
-            down_input = down_outputs[-1]
+            down_outputs.append(down_input)
 
         mid_output: torch.Tensor = down_outputs[-1]
         for i in range(self.n_mid_blocks):
-            mid_condition: torch.Tensor | None = prepared_conditioning.mid_condition if i == 0 else None
+            mid_condition = prepared_conditioning.first_mid_condition if i == 0 else condition_by_scale[-1]
             mid_output = self.mid_blocks[i](
                 target=mid_output,
-                condition=condition if mid_condition is None else mid_condition,
+                condition=mid_condition,
                 step=block_step, condition_days=condition_days, target_days=target_days,
                 condition_bias=prepared_conditioning.mid_bias if i == 0 else None,
+                encoded_history=mid_history[i],
             )
 
         up_output: torch.Tensor = mid_output
@@ -1321,12 +1410,14 @@ class Denoiser(_Finetunable, NamedModel, nn.Module):
             )
             up_output = self.up_blocks[i](
                 target=concat,
-                condition=condition,
+                condition=condition_by_scale[-i - 1],
                 step=block_step, condition_days=condition_days, target_days=target_days,
+                encoded_history=up_history[i],
             )
 
         assert len(down_outputs) == 0, f"down_outputs must exhaust, getting {len(down_outputs)} items left"
-        output: torch.Tensor = self.head(up_output.flatten(0, 1))
+        skip_features = self.full_resolution_skip(full_resolution_features.flatten(0, 1))
+        output: torch.Tensor = self.head(up_output.flatten(0, 1) + skip_features)
         output = output.reshape_as(target)
         return output
 

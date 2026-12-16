@@ -734,7 +734,7 @@ class DiffusionTrainer(RequireVAEEncoders, _AbstractTrainer):
         noisy_target, true_velocity = self.forward_process.add_noise(
             original_latent=target_latent, k=integer_step
         )
-        # Predict gaussian using Denoiser
+        # Predict velocity using Denoiser
         predicted_velocity: torch.Tensor = self.net(
             target=noisy_target,
             condition=condition_latent,

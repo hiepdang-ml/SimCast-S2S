@@ -61,11 +61,18 @@ class ECMWFReader:
         return da.interp(latitude=newlat, longitude=newlon, method="linear")
 
     @staticmethod
+    def _verification_dates(end_times: xr.DataArray) -> xr.DataArray:
+        assert end_times.dims == ("time", "step")
+        if bool((end_times != end_times.dt.floor("D")).any()):
+            raise ValueError("ECMWF daily precipitation must end at 00:00 UTC to match ERA5 daily fields")
+        # The accumulation ending at midnight belongs to the preceding UTC calendar day.
+        return end_times - np.timedelta64(1, "D")
+
+    @staticmethod
     def eligible_forecast_indices(da: xr.DataArray) -> list[int]:
-        valid_time: xr.DataArray = da.coords["valid_time"]
-        assert valid_time.dims == ("time", "step")
-        start_years: NDArray[np.int64] = valid_time.isel(step=0).dt.year.values.astype(np.int64)
-        end_years: NDArray[np.int64] = valid_time.isel(step=-1).dt.year.values.astype(np.int64)
+        dates = ECMWFReader._verification_dates(da.coords["valid_time"])
+        start_years: NDArray[np.int64] = dates.isel(step=0).dt.year.values.astype(np.int64)
+        end_years: NDArray[np.int64] = dates.isel(step=-1).dt.year.values.astype(np.int64)
         init_years: NDArray[np.int64] = da.time.dt.year.values.astype(np.int64)
         flag1: NDArray[np.bool_] = start_years == end_years
         flag2: NDArray[np.bool_] = init_years == start_years
@@ -76,8 +83,9 @@ class ECMWFReader:
         daily_totals: xr.DataArray = cumulative.diff(dim="step", label="upper")
         assert daily_totals.dims == ("number", "time", "step", "latitude", "longitude")
         valid_time: xr.DataArray = da["valid_time"].sel(step=self.output_steps)
-        daily_totals = daily_totals.assign_coords(valid_time=valid_time)
-        return daily_totals
+        return daily_totals.assign_coords(
+            valid_time=valid_time, verification_date=self._verification_dates(valid_time),
+        )
 
     def read(self) -> xr.DataArray:
         monthly_outputs: list[xr.DataArray] = []
@@ -155,9 +163,9 @@ class ECMWFPreprocessor:
     def preprocess_predictions(self, da: xr.DataArray) -> xr.DataArray:
         required_dims: tuple[str, ...] = ("number", "time", "step", "latitude", "longitude")
         assert da.dims == required_dims, f"Expected dims {required_dims}, got {da.dims}"
+        dates: xr.DataArray = da.coords["verification_date"]
         feb29_mask: NDArray[np.bool_] = (
-            (da.coords["valid_time"].dt.month.values == 2) &
-            (da.coords["valid_time"].dt.day.values == 29)
+            (dates.dt.month.values == 2) & (dates.dt.day.values == 29)
         )
         keep_mask: NDArray[np.bool_] = ~np.any(feb29_mask, axis=1)
         keep_indices: NDArray[np.int64] = np.flatnonzero(keep_mask).astype(np.int64, copy=False)
@@ -169,23 +177,21 @@ class ECMWFPreprocessor:
             "Unexpected prediction shape: "
             f"expected {(n_members, n_samples, n_output_days, self.H, self.W)}, got {da.shape}"
         )
-        valid_time: xr.DataArray = da.coords["valid_time"]
-        years: NDArray[np.float32] = valid_time.dt.year.values.astype(np.float32)
-        dayofyears: NDArray[np.int64] = valid_time.dt.dayofyear.values.astype(np.int64)
-        assert valid_time.shape == years.shape == dayofyears.shape == (n_samples, n_output_days)
+        dates = da.coords["verification_date"]
+        assert dates.shape == (n_samples, n_output_days)
         flattened: xr.DataArray = da.transpose("time", "step", "number", "latitude", "longitude").stack(
             sample=("time", "step", "number")
         ).transpose("sample", "latitude", "longitude")
         assert flattened.shape == (n_samples * n_output_days * n_members, self.H, self.W)
-        flat_valid_time: xr.DataArray = valid_time.expand_dims(number=da.coords["number"]).transpose(
+        flat_dates: xr.DataArray = dates.expand_dims(number=da.coords["number"]).transpose(
             "time", "step", "number"
         ).stack(sample=("time", "step", "number"))
-        assert flat_valid_time.shape == (n_samples * n_output_days * n_members,)
-        processed: xr.DataArray = self._preprocess(da=flattened, valid_time=flat_valid_time)
+        assert flat_dates.shape == (n_samples * n_output_days * n_members,)
+        processed: xr.DataArray = self._preprocess(da=flattened, valid_time=flat_dates)
         output: xr.DataArray = processed.unstack("sample").transpose("number", "time", "step", "latitude", "longitude")
-        output = output.assign_coords(valid_time=da.coords["valid_time"])
+        output = output.assign_coords(valid_time=da.coords["valid_time"], verification_date=dates)
         assert output.shape == (n_members, n_samples, n_output_days, self.H, self.W)
-        assert output.coords["valid_time"].dims == ("time", "step")
+        assert output.coords["verification_date"].dims == ("time", "step")
         return output
 
     def preprocess_groundtruths(self, da: xr.DataArray) -> xr.DataArray:
@@ -293,37 +299,17 @@ class ECMWFGenerator:
         self.n_members, self.n_samples, self.n_output_days, self.H, self.W = self.prediction_tensor.shape
         assert (self.H, self.W) == metadata.resolution
 
-    @staticmethod
-    def _get_date_index(year: int) -> list[np.datetime64]:
-        start_date: dt.date = dt.date(year, 1, 1)
-        end_date: dt.date = dt.date(year, 12, 31)
-        values: list[np.datetime64] = []
-        current: dt.date = start_date
-        while current <= end_date:
-            if not (current.month == 2 and current.day == 29):
-                values.append(np.datetime64(current.isoformat()))
-            current += dt.timedelta(days=1)
-        assert len(values) == 365
-        return values
-
     @cached_property
-    def sample_timearray_lookup(self) -> dict[int, NDArray[np.datetime64]]:
-        valid_time: xr.DataArray = self.prediction_array.coords["valid_time"]
-        assert valid_time.dims == ("time", "step"), f"Unexpected valid_time dims: {valid_time.dims}"
-        values: NDArray[np.datetime64] = valid_time.values
-        assert values.shape == (self.n_samples, self.n_output_days), (
-            "Unexpected valid_time lookup shape: "
-            f"expected {(self.n_samples, self.n_output_days)}, got {values.shape}"
-        )
-        return dict(enumerate(values))
+    def verification_dates_by_sample(self) -> NDArray[np.datetime64]:
+        dates: xr.DataArray = self.prediction_array.coords["verification_date"]
+        assert dates.dims == ("time", "step")
+        assert dates.shape == (self.n_samples, self.n_output_days)
+        return dates.values.astype("datetime64[D]")
 
     @cached_property
     def prediction_years(self) -> list[int]:
-        years: NDArray[np.int64] = (
-            self.prediction_array.coords["valid_time"].values
-            .astype("datetime64[Y]").astype(np.int64).reshape(-1) + 1970
-        )
-        return sorted(set(years.tolist()))
+        years: NDArray[np.datetime64] = self.verification_dates_by_sample.astype("datetime64[Y]")
+        return (np.unique(years).astype(np.int64) + 1970).tolist()
 
     @cached_property
     def era5_truth(self) -> dict[np.datetime64, torch.Tensor]:
@@ -337,7 +323,8 @@ class ECMWFGenerator:
             da = self.preprocessor.preprocess_groundtruths(da=da)
             tensor: torch.Tensor = torch.from_numpy(da.values.astype(np.float32))
             assert tensor.shape == (365, self.H, self.W)
-            for day_idx, date_value in enumerate(self._get_date_index(year)):
+            dates = da.coords["valid_time"].values.astype("datetime64[D]")
+            for day_idx, date_value in enumerate(dates):
                 record: torch.Tensor = tensor[day_idx]
                 assert record.shape == (self.H, self.W)
                 result[date_value] = record
@@ -384,12 +371,11 @@ class ECMWFGenerator:
         return self._sample_info(sample_id, start, start + 6)
 
     def _sample_info(self, sample_id: int, first_day: int, last_day: int) -> SampleInfo:
-        prediction_time: NDArray[np.datetime64] = self.sample_timearray_lookup[sample_id]
-        assert prediction_time.shape == (self.n_output_days,)
+        dates: NDArray[np.datetime64] = self.verification_dates_by_sample[sample_id]
         init_time: np.datetime64 = self.prediction_array.coords["time"].values[sample_id]
         init_dt: dt.datetime = self._to_datetime(init_time)
-        out_start_dt: dt.datetime = self._to_datetime(prediction_time[first_day])
-        out_end_dt: dt.datetime = self._to_datetime(prediction_time[last_day])
+        out_start_dt: dt.datetime = self._to_datetime(dates[first_day])
+        out_end_dt: dt.datetime = self._to_datetime(dates[last_day])
         return SampleInfo(
             sim_id="ecmwf",
             in_startdate=init_dt.strftime("%Y/%m/%d"),
@@ -404,19 +390,17 @@ class ECMWFGenerator:
         return daily.mean(dim=1)
 
     def get_groundtruth(self, sample_id: int, week_idx: int) -> torch.Tensor:
-        prediction_time: NDArray[np.datetime64] = self.sample_timearray_lookup[sample_id]
-        assert prediction_time.shape == (self.n_output_days,)
+        dates: NDArray[np.datetime64] = self.verification_dates_by_sample[sample_id]
         start: int = week_idx * 7
-        tensors = [self._daily_groundtruth(value) for value in prediction_time[start:start + 7]]
+        tensors = [self._daily_groundtruth(date) for date in dates[start:start + 7]]
         groundtruth: torch.Tensor = torch.stack(tensors, dim=0)
         assert groundtruth.shape == (7, self.H, self.W)
         return groundtruth.mean(dim=0)
 
-    def _daily_groundtruth(self, valid_time: np.datetime64) -> torch.Tensor:
-        day_key = valid_time.astype("datetime64[D]")
-        if day_key not in self.era5_truth:
-            raise KeyError(f"Missing ERA5 groundtruth for valid_time={day_key}")
-        return self.era5_truth[day_key]
+    def _daily_groundtruth(self, date: np.datetime64) -> torch.Tensor:
+        if date not in self.era5_truth:
+            raise KeyError(f"Missing ERA5 groundtruth for verification date {date}")
+        return self.era5_truth[date]
 
     def _make_filename_prefix(self, sampleinfo: SampleInfo) -> str:
         prefix: str = (
@@ -432,10 +416,10 @@ class ECMWFGenerator:
         daily_io = TorchDictIO(dirpath=(dataset_dir / "daily" / "tensors").as_posix())
         weekly_io = TorchDictIO(dirpath=(dataset_dir / "weekly" / "tensors").as_posix())
         for sample_id in range(self.n_samples):
-            for day_idx, valid_time in enumerate(self.sample_timearray_lookup[sample_id]):
+            for day_idx, date in enumerate(self.verification_dates_by_sample[sample_id]):
                 self._save_period(
                     daily_io, self._sample_info(sample_id, day_idx, day_idx),
-                    self.prediction_tensor[:, sample_id, day_idx], self._daily_groundtruth(valid_time),
+                    self.prediction_tensor[:, sample_id, day_idx], self._daily_groundtruth(date),
                     period="day", lead=self.metadata.n_lead_days + day_idx + 1,
                 )
             for week_idx in range(self.n_output_weeks):

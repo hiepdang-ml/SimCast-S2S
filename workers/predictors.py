@@ -14,6 +14,7 @@ from datapipeline.dataset import CESM2
 from datapipeline.readers import CESM2_LandmaskReader, CESM2_CoordinatesReader
 from datapipeline.dataset import ERA5
 from datapipeline.readers import ERA5_LandmaskReader, ERA5_CoordinatesReader
+from datapipeline.preprocessing import PrecipitationMask
 from datapipeline.utils import DataBatch, SampleInfo
 from common.metrics import ErrorMap, MAEMap, GeographicalRsquaredMap, GeographicalMAE, GeographicalMSE
 from common.plotting import PredictionPlotter
@@ -438,6 +439,8 @@ class SimCastS2SPredictor(RequireVAEEncoders, _ForecastPredictor):
             batch_size=batch_size,
         )
         self.denoiser: Denoiser = denoiser
+        self._train_metadata: MetaData = MetaData(dataset_name=dataset.metadata.dataset_name, split="train")
+        self._precipitation_masks: dict[str, torch.Tensor] = {}
 
         # Freeze wind_encoder
         self.wind_encoder: VAEEncoder = wind_encoder.to(self.device)
@@ -502,12 +505,13 @@ class SimCastS2SPredictor(RequireVAEEncoders, _ForecastPredictor):
         assert L == self.n_output_days
         weekly_period_infos = self._get_period_infos(sampleinfos, averaging_days=7)
         daily_period_infos = self._get_period_infos(sampleinfos, averaging_days=1)
+        precipitation_mask = self._get_precipitation_mask(sampleinfos)
 
         condition_latent: torch.Tensor
         target_latent: torch.Tensor
         condition_latent, target_latent = self.vae_encode(condition=condition, target=groundtruth)
         prepared_conditioning: PreparedConditioning = self.denoiser.prepare_conditioning(
-            condition_latent, condition_days, target_days,
+            condition_latent, condition_days, target_days, cache_history=True,
         )
         weekly_groundtruth = self._weekly_mean(groundtruth)
 
@@ -549,6 +553,7 @@ class SimCastS2SPredictor(RequireVAEEncoders, _ForecastPredictor):
             daily_prediction: torch.Tensor = self.precip_decoder(target_latent_0.flatten(0, 1))
             assert daily_prediction.shape == (batch_size * L, 1, self.H, self.W, self.out_features)
             daily_prediction = daily_prediction.reshape(batch_size, L, self.H, self.W, self.out_features)
+            daily_prediction.masked_fill_(precipitation_mask, 0.0)
             self._save_member_results(
                 daily_prediction, groundtruth, daily_period_infos,
                 member_idx=member_idx, ensemble_size=self.ensemble_size,
@@ -576,6 +581,17 @@ class SimCastS2SPredictor(RequireVAEEncoders, _ForecastPredictor):
                 first_forecast_day=self.first_forecast_day + day_offset,
             )
         return weekly_ensemble_mean, weekly_groundtruth
+
+    def _get_precipitation_mask(self, sampleinfos: list[SampleInfo]) -> torch.Tensor:
+        masks: list[torch.Tensor] = []
+        for info in sampleinfos:
+            sim_id = info.sim_id
+            if sim_id not in self._precipitation_masks:
+                path = PrecipitationMask.state_path(self._train_metadata, sim_id)
+                mask = PrecipitationMask.load_mask(path, (self.H, self.W))
+                self._precipitation_masks[sim_id] = mask.to(self.device)
+            masks.append(self._precipitation_masks[sim_id])
+        return torch.stack(masks)[:, None, :, :, None]
 
     def _save_ensemble_results(
         self,

@@ -46,9 +46,8 @@ class RequireVAEEncoders:
         # Deterministic conditioning: all posterior means, followed by all
         # posterior standard deviations, in context-group order.
         condition_latent = torch.cat([condition_mu, condition_std], dim=2)
-        # Encode target
-        target_mu, target_logvar = self._encode(self.precip_encoder, target)
-        target_latent: torch.Tensor = VAEEncoder.reparameterize(target_mu, target_logvar, scale=1.0)
+        # Use the posterior mean as the clean target before adding diffusion noise.
+        target_latent, _ = self._encode(self.precip_encoder, target)
         return condition_latent, target_latent
 
     @staticmethod

@@ -10,7 +10,7 @@ from common.configs import DatasetName, CNNConfig, UnetConfig, ClimatologyConfig
 from models.baselines import CNN, UNet, Climatology
 from models.simcasts2s import (
     VAE, VAE_Wind, VAE_Mass, VAE_Thermal, VAE_Hydro, VAE_Precip, Denoiser,
-    build_noise_scheduler,
+    CosineNoiseScheduler,
 )
 
 
@@ -194,8 +194,9 @@ def main(
         checkpoint_loader = CheckpointLoader(checkpoint_path=model_config.from_checkpoint.as_posix())
         net = checkpoint_loader.load_as(Denoiser, scope=globals())
         assert isinstance(net, Denoiser)
-        noise_scheduler = build_noise_scheduler(
-            checkpoint_loader.scheduler_configs["diffusion_schedule"],
+        schedule = checkpoint_loader.scheduler_configs["diffusion_schedule"]
+        noise_scheduler = CosineNoiseScheduler(
+            n_steps=schedule["train_steps"], cosine_offset=schedule["cosine_offset"],
         )
         if net.is_finetuning:
             net.freeze_backbone()

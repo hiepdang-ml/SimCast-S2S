@@ -395,7 +395,7 @@ class VAE(_Freezable, NamedModel, nn.Module):
         _batch_size: int = x.shape[0]
         mu: torch.Tensor; logvar: torch.Tensor  # noqa
         mu, logvar = self.encoder(x)
-        z: torch.Tensor = VAEEncoder.reparameterize(mu=mu, logvar=logvar)
+        z: torch.Tensor = VAEEncoder.reparameterize(mu=mu, logvar=logvar, scale=1.)
         reconstructed_x: torch.Tensor = self.decoder(z)
         assert reconstructed_x.shape == x.shape
         return reconstructed_x, mu, logvar
