@@ -1,4 +1,5 @@
 from argparse import ArgumentParser, Namespace
+from collections.abc import Collection
 from pathlib import Path
 from functools import cached_property
 import datetime as dt
@@ -24,9 +25,11 @@ class ECMWFReader:
     def __init__(
         self,
         root: str, n_lead_days: int, n_output_days: int,
-        target_resolution: tuple[int, int],
+        target_latitudes: NDArray[np.float64],
+        target_longitudes: NDArray[np.float64],
         from_year: int,
         to_year: int,
+        verification_years: Collection[int] | None = None,
     ) -> None:
         self.root: Path = Path(root)
         filepaths: list[Path] = sorted(self.root.glob("*.grib"))
@@ -38,7 +41,9 @@ class ECMWFReader:
         assert len(self.filepaths) > 0, f"No ECMWF GRIB files found in {self.root}"
         self.n_lead_days: int = n_lead_days
         self.n_output_days: int = n_output_days
-        self.target_resolution: tuple[int, int] = target_resolution
+        self.target_latitudes: NDArray[np.float64] = target_latitudes
+        self.target_longitudes: NDArray[np.float64] = target_longitudes
+        self.verification_years: Collection[int] | None = verification_years
 
     @cached_property
     def output_steps(self) -> list[np.timedelta64]:
@@ -51,14 +56,25 @@ class ECMWFReader:
         return [np.timedelta64(self.n_lead_days, "D")] + self.output_steps
 
     @staticmethod
-    def resize(da: xr.DataArray, target_resolution: tuple[int, int]) -> xr.DataArray:
-        newlat: NDArray[np.float64] = np.linspace(
-            da.latitude.min().item(), da.latitude.max().item(), target_resolution[0]
+    def resize(
+        da: xr.DataArray,
+        target_latitudes: NDArray[np.float64],
+        target_longitudes: NDArray[np.float64],
+    ) -> xr.DataArray:
+        da = ERA5Utilities.fliplatitude(da)
+        first_longitude: float = float(da.longitude.values[0])
+        # Extend the source grid across the seam to interpolate ERA5 cells east of its last column.
+        wrapped_column: xr.DataArray = da.isel(longitude=slice(0, 1)).assign_coords(
+            longitude=[first_longitude + 360.0],
         )
-        newlon: NDArray[np.float64] = np.linspace(
-            da.longitude.min().item(), da.longitude.max().item(), target_resolution[1]
+        periodic: xr.DataArray = xr.concat(
+            [da, wrapped_column], dim="longitude", coords="minimal", join="exact",
         )
-        return da.interp(latitude=newlat, longitude=newlon, method="linear")
+        wrapped_targets: NDArray[np.float64] = (target_longitudes - first_longitude) % 360.0 + first_longitude
+        resized: xr.DataArray = periodic.interp(
+            latitude=target_latitudes, longitude=wrapped_targets, method="linear", assume_sorted=True,
+        )
+        return resized.assign_coords(longitude=target_longitudes)
 
     @staticmethod
     def _verification_dates(end_times: xr.DataArray) -> xr.DataArray:
@@ -69,14 +85,15 @@ class ECMWFReader:
         return end_times - np.timedelta64(1, "D")
 
     @staticmethod
-    def eligible_forecast_indices(da: xr.DataArray) -> list[int]:
-        dates = ECMWFReader._verification_dates(da.coords["valid_time"])
-        start_years: NDArray[np.int64] = dates.isel(step=0).dt.year.values.astype(np.int64)
-        end_years: NDArray[np.int64] = dates.isel(step=-1).dt.year.values.astype(np.int64)
-        init_years: NDArray[np.int64] = da.time.dt.year.values.astype(np.int64)
-        flag1: NDArray[np.bool_] = start_years == end_years
-        flag2: NDArray[np.bool_] = init_years == start_years
-        return np.flatnonzero(flag1 & flag2).tolist()
+    def eligible_forecast_indices(
+        da: xr.DataArray,
+        verification_years: Collection[int] | None = None,
+    ) -> list[int]:
+        dates: xr.DataArray = ECMWFReader._verification_dates(da.coords["valid_time"])
+        if verification_years is None:
+            return list(range(dates.sizes["time"]))
+        covered_days: NDArray[np.bool_] = np.isin(dates.dt.year.values, tuple(verification_years))
+        return np.flatnonzero(covered_days.all(axis=1)).tolist()
 
     def accumulated_tp_to_daily_totals(self, da: xr.DataArray) -> xr.DataArray:
         cumulative: xr.DataArray = da.sel(step=self.boundary_steps)
@@ -93,18 +110,24 @@ class ECMWFReader:
             ds: xr.Dataset = xr.open_dataset(filepath, engine="cfgrib")
             raw_tp: xr.DataArray = ds[self.VAR_NAME]
             output_window: xr.DataArray = raw_tp.sel(step=self.output_steps)
-            time_indices: list[int] = self.eligible_forecast_indices(output_window)
-            if len(time_indices) == 0:
-                # edge months may not have enough eligible indices -> skip
+            time_indices: list[int] = self.eligible_forecast_indices(output_window, self.verification_years)
+            skipped: int = output_window.sizes["time"] - len(time_indices)
+            if skipped:
+                print(
+                    f"Skipped {skipped} starts in {filepath.name} because ERA5 observations "
+                    "or detrending state are unavailable for part of the verification window."
+                )
+            if not time_indices:
                 continue
             da: xr.DataArray = raw_tp.isel(time=time_indices)
             da = self.accumulated_tp_to_daily_totals(da)
             # Daily kg m^-2 is daily mm of water equivalent. Convert to mean hourly depth in metres.
             da = (da / ERA5_TP_TO_DAILY_MM).assign_attrs(units="m")
-            da = ERA5Utilities.fliplatitude(da)
-            da = self.resize(da, self.target_resolution)
+            da = self.resize(da, self.target_latitudes, self.target_longitudes)
             monthly_outputs.append(da.clip(min=0, keep_attrs=True))
             print(f"Read: {filepath}")
+        if not monthly_outputs:
+            raise ValueError("No ECMWF forecasts have verification data for their full output window")
         return xr.concat(objs=monthly_outputs, dim="time")
 
 
@@ -311,14 +334,21 @@ class ECMWFGenerator:
         years: NDArray[np.datetime64] = self.verification_dates_by_sample.astype("datetime64[Y]")
         return (np.unique(years).astype(np.int64) + 1970).tolist()
 
+    def _era5_truth_path(self, year: int) -> Path:
+        return self.groundtruth_path / self.output_name / f"{self.output_name}_{year}.nc"
+
     @cached_property
     def era5_truth(self) -> dict[np.datetime64, torch.Tensor]:
         result: dict[np.datetime64, torch.Tensor] = {}
         for year in self.prediction_years:
-            filename: str = f"{self.output_name}/{self.output_name}_{year}.nc"
-            filepath: Path = self.groundtruth_path.joinpath(filename)
-            assert filepath.exists()
-            da: xr.DataArray = xr.open_dataarray(filepath, engine="netcdf4").load()
+            filepath: Path = self._era5_truth_path(year)
+            with xr.open_dataarray(filepath, engine="netcdf4") as observations:
+                if not all(
+                    np.array_equal(observations[axis].values, self.prediction_array[axis].values)
+                    for axis in ("latitude", "longitude")
+                ):
+                    raise ValueError(f"ERA5 verification grid differs from the ECMWF output grid in {filepath}")
+                da: xr.DataArray = observations.load()
             ERA5Utilities.validate_complete_data(da=da, var_name=self.output_name, year=year)
             da = self.preprocessor.preprocess_groundtruths(da=da)
             tensor: torch.Tensor = torch.from_numpy(da.values.astype(np.float32))
@@ -332,13 +362,24 @@ class ECMWFGenerator:
 
     @cached_property
     def prediction_array(self) -> xr.DataArray:
+        verification_years: set[int] = {
+            year for year in self.preprocessor.trend_lines
+            if year >= self.from_year and self._era5_truth_path(year).is_file()
+        }
+        if not verification_years:
+            raise FileNotFoundError("No ERA5 precipitation arrays with detrending state are available for verification")
+        with xr.open_dataarray(self._era5_truth_path(min(verification_years)), engine="netcdf4") as reference:
+            target_latitudes: NDArray[np.float64] = reference.latitude.values.astype(np.float64, copy=False)
+            target_longitudes: NDArray[np.float64] = reference.longitude.values.astype(np.float64, copy=False)
         reader: ECMWFReader = ECMWFReader(
             root=self.prediction_path.as_posix(),
             n_lead_days=self.metadata.n_lead_days,
             n_output_days=self.metadata.n_output_days,
-            target_resolution=self.metadata.resolution,
+            target_latitudes=target_latitudes,
+            target_longitudes=target_longitudes,
             from_year=self.from_year,
             to_year=self.to_year,
+            verification_years=verification_years,
         )
         predictions: xr.DataArray = reader.read()
         predictions = self.preprocessor.preprocess_predictions(da=predictions)

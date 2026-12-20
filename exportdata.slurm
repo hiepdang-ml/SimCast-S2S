@@ -10,11 +10,11 @@
 #SBATCH --mail-type=ALL
 #SBATCH --account=mamalakislab
 #SBATCH --output=./.slurmlogs/%j.out
-#SBATCH --job-name="cesm2"
+#SBATCH --job-name="era5"
 
 source $HOME/.bashrc &&
 source $HOME/miniconda3/etc/profile.d/conda.sh &&
 conda activate SimCast-S2S &&
 export PYTHONPATH=$HOME/SimCast-S2S &&
 
-python exportdata.py --dataset=cesm2 --fresh
+python exportdata.py --dataset=era5 --fresh

@@ -212,7 +212,7 @@ climatology:
 
 ecmwf-s2s:
   groundtruth_path: "/standard/mamalakislab_storage/shared/era5/arrays/"
-  prediction_path: /standard/mamalakislab_storage/shared/ecmwfs2s/
+  prediction_path: "/standard/mamalakislab_storage/shared/ecmwfs2s/"
   target_path: "/scratch/zgp2ps/s2s_results/ecmwfs2s/"
 
 
@@ -387,7 +387,7 @@ diffusion:
   cosine_offset: 0.008  # standard, should not change
   # Sampling
   eta: 0.
-  inference_steps: 500
+  inference_steps: 100
   ensemble_size: 100
   # Training
   learning_rate: 1e-5
@@ -422,4 +422,4 @@ diffusion:
   # from_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/diffusion_v5.1/diffusion15.pt"
   from_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/finetune/diffusion_v5.1_lora8/diffusion22.pt"
   saved_checkpoint_directory: "/scratch/zgp2ps/s2s_checkpoints/finetune/diffusion_v5.1_lora8/"
-  target_path: "/scratch/zgp2ps/s2s_results/finetune/diffusion_v5.1_lora8/nsteps200/"
+  target_path: "/scratch/zgp2ps/s2s_results/finetune/diffusion_v5.1_lora8/nsteps100/"

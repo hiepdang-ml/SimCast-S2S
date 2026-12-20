@@ -84,9 +84,16 @@ class TensorExporter:
             return ERA5_DataReader().get_tensor(var_name=var_name, year=year)
         return CESM2_DataReader(var_name=var_name, sim_id=sim_id, year=year).tensor
 
+    def _prepare_variable_year(self, var_name: str, sim_id: str, year: int) -> torch.Tensor:
+        """Apply data corrections before fitting or transforming daily fields."""
+        values = self._read_variable_year(var_name=var_name, sim_id=sim_id, year=year)
+        if self.dataset_name == "era5" and var_name in ("u200", "v200", "u500", "v500", "u850", "v850"):
+            values[:, [0, -1], :] = 0.0
+        return values
+
     def _load_transformed_year(self, var_name: str, sim_id: str, year: int) -> torch.Tensor:
         """Load daily values and apply their configured function before detrending."""
-        raw_tensor: torch.Tensor = self._read_variable_year(var_name=var_name, sim_id=sim_id, year=year)
+        raw_tensor: torch.Tensor = self._prepare_variable_year(var_name=var_name, sim_id=sim_id, year=year)
         return self.functional_transform.transform(raw_tensor, var_name=var_name)
 
     def _load_variable(self, var_name: str, metadata: MetaData) -> VariableContainer:
@@ -111,7 +118,7 @@ class TensorExporter:
         mean_container: VariableContainer = VariableContainer(var_name=var_name, metadata=metadata)
 
         def read_and_record(sim_id: str, year: int) -> torch.Tensor:
-            raw: torch.Tensor = self._read_variable_year(var_name, sim_id, year)
+            raw: torch.Tensor = self._prepare_variable_year(var_name, sim_id, year)
             assert raw.shape == (365, *metadata.resolution)
             value: torch.Tensor = self.functional_transform.transform(raw, var_name=var_name)
             mean_container.set(sim_id=sim_id, year=year, value=value.mean(dim=0, keepdim=True))
