@@ -386,7 +386,7 @@ diffusion:
   train_steps: 1000
   cosine_offset: 0.008  # standard, should not change
   # Sampling
-  eta: 0.
+  eta: 1.
   inference_steps: 100
   ensemble_size: 100
   # Training
@@ -422,4 +422,4 @@ diffusion:
   # from_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/diffusion_v5.1/diffusion15.pt"
   from_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/finetune/diffusion_v5.1_lora8/diffusion22.pt"
   saved_checkpoint_directory: "/scratch/zgp2ps/s2s_checkpoints/finetune/diffusion_v5.1_lora8/"
-  target_path: "/scratch/zgp2ps/s2s_results/finetune/diffusion_v5.1_lora8/nsteps100/"
+  target_path: "/scratch/zgp2ps/s2s_results/finetune/diffusion_v5.1_lora8/eta100_nsteps100/"
