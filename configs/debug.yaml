@@ -4,44 +4,18 @@
 cesm2:
   raw_root: /standard/mamalakislab_storage/shared/cesm2/data/
   landmask_root: /standard/mamalakislab_storage/shared/cesm2/landmask/
-  input_vars:
-  - U200
-  - V200
-  - U500
-  - V500
-  - OMEGA500
-  - U850
-  - V850
-  - Z200
-  - Z500
-  - Z850
-  - PSL
-  - TS
-  - T200
-  - T500
-  - T850
-  - FLUT
-  - TMQ
-  - Q200
-  - Q500
-  - Q850
-  - PRECT
-  output_vars:
-  - PRECT
-  resolution:
-  - 192
-  - 288
-  sim_ids:
-  - '1011.001'
-  - '1031.002'
-  - '1051.003'
-  - '1071.004'
-  - '1091.005'
-  - '1111.006'
-  - '1131.007'
-  - '1151.008'
-  - '1171.009'
-  - '1191.010'
+  input_vars: [
+    "U200", "V200", "U500", "V500", "OMEGA500", "U850", "V850",
+    "Z200", "Z500", "Z850", "PSL",
+    "TS", "T200", "T500", "T850", "FLUT",
+    "TMQ", "Q200", "Q500", "Q850",
+    "PRECT",
+  ]
+  output_vars: ["PRECT"]
+  resolution: [192, 288]
+  sim_ids: [
+    "1011.001", "1031.002", "1051.003", "1071.004", "1091.005", "1111.006", "1131.007", "1151.008", "1171.009", "1191.010",
+  ]
   train_start_year: 1950
   train_end_year: 2000
   val_start_year: 2001
@@ -72,35 +46,16 @@ era5:
   raw_root: /standard/mamalakislab_storage/shared/era5/raw/
   array_root: /standard/mamalakislab_storage/shared/era5/arrays/
   landmask_root: /standard/mamalakislab_storage/shared/era5/raw/landmask/
-  input_vars:
-  - u200
-  - v200
-  - u500
-  - v500
-  - w500
-  - u850
-  - v850
-  - z200
-  - z500
-  - z850
-  - msl
-  - skt
-  - t200
-  - t500
-  - t850
-  - avgtnlwrf
-  - tcwv
-  - q200
-  - q500
-  - q850
-  - tp
-  output_vars:
-  - tp
-  resolution:
-  - 192
-  - 288
-  sim_ids:
-  - reanalysis
+  input_vars: [
+    "u200", "v200", "u500", "v500", "w500", "u850", "v850",
+    "z200", "z500", "z850", "msl",
+    "skt", "t200", "t500", "t850", "avgtnlwrf",
+    "tcwv", "q200", "q500", "q850",
+    "tp",
+  ]
+  output_vars: ["tp"]
+  resolution: [192, 288]
+  sim_ids: ["reanalysis"]
   train_start_year: 1940
   train_end_year: 2010
   val_start_year: 2011
@@ -247,41 +202,38 @@ vae-precip:
   from_checkpoint: /scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_precip_2times/vaeprecip15.pt
   saved_checkpoint_directory: /scratch/zgp2ps/s2s_debug/checkpoints/vae-precip/
   target_path: /scratch/zgp2ps/s2s_debug/results/vae-precip/
+vae-target:
+  latent_dim: 32
+  hidden_dim: 128
+  n_scaling_blocks: 3
+  n_convstack_layers: 8
+  n_convhead_layers: 4
+  lambda: 0.9
+  learning_rate: 1e-4
+  train_batch_size: 1
+  val_batch_size: 1
+  n_epochs: 1
+  patience: 1
+  tolerance: 0.0
+  save_frequency: 1
+  from_checkpoint: null
+  saved_checkpoint_directory: /scratch/zgp2ps/s2s_debug/checkpoints/vae-target/
+  target_path: /scratch/zgp2ps/s2s_debug/results/vae-target/
 diffusion:
   target_dim: 32
   condition_dim: 224
-  down_out_dims:
-  - 128
-  - 256
-  mid_out_dims:
-  - 256
-  - 256
-  up_out_dims:
-  - 256
-  - 128
-  down_transformer_model_dims:
-  - 128
-  - 128
-  mid_transformer_model_dims:
-  - 128
-  - 128
-  up_transformer_model_dims:
-  - 128
-  - 128
+  down_out_dims: [128, 256]
+  mid_out_dims: [256, 256]
+  up_out_dims: [256, 128]
+  down_transformer_model_dims: [128, 128]
+  mid_transformer_model_dims: [128, 128]
+  up_transformer_model_dims: [128, 128]
   n_conv_layers_per_scaling_block: 6
-  n_transformer_encoder_layers_per_scaling_block:
-  - 2
-  - 4
-  n_transformer_decoder_layers_per_scaling_block:
-  - 2
-  - 4
+  n_transformer_encoder_layers_per_scaling_block: [2, 4]
+  n_transformer_decoder_layers_per_scaling_block: [2, 4]
   n_conv_layers_per_mid_block: 3
-  n_transformer_encoder_layers_per_mid_block:
-  - 2
-  - 2
-  n_transformer_decoder_layers_per_mid_block:
-  - 2
-  - 2
+  n_transformer_encoder_layers_per_mid_block: [2, 2]
+  n_transformer_decoder_layers_per_mid_block: [2, 2]
   transformer_feedforward_dim: 1024
   n_attention_heads: 4
   transformer_maxlength: 84
@@ -291,7 +243,6 @@ diffusion:
   inference_steps: 5
   ensemble_size: 2
   learning_rate: 1e-5
-  temporal_loss_weight: 0.0
   train_batch_size: 1
   val_batch_size: 1
   n_epochs: 1
@@ -303,6 +254,7 @@ diffusion:
   vae_thermal_checkpoint: /scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_thermal_16times/vaethermal4.pt
   vae_hydro_checkpoint: /scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_hydro_16times/vaehydro21.pt
   vae_precip_checkpoint: /scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_precip_2times/vaeprecip15.pt
-  from_checkpoint: /scratch/zgp2ps/s2s_checkpoints/finetune/diffusion_v5.1_lora8/diffusion22.pt
-  saved_checkpoint_directory: /scratch/zgp2ps/s2s_debug/checkpoints/diffusion/
-  target_path: /scratch/zgp2ps/s2s_debug/results/diffusion/
+  vae_target_checkpoint: /scratch/zgp2ps/s2s_debug/checkpoints/vae-target/vaetarget1.pt
+  from_checkpoint: null
+  saved_checkpoint_directory: /scratch/zgp2ps/s2s_debug/checkpoints/diffusion_v5.2/
+  target_path: /scratch/zgp2ps/s2s_debug/results/diffusion_v5.2/

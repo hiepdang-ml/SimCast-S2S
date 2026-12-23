@@ -34,6 +34,7 @@ include = ["simcast_s2s*"]
 
 [tool.pyright]
 include = ["src", "scripts"]
+extraPaths = ["src"]
 exclude = [
     "**/__pycache__",
     "**/.ipynb_checkpoints",

@@ -10,7 +10,7 @@ from simcast_s2s.workers.predictors import Visualizer
 def main(
     model: Literal[
         "cnn", "unet", "climatology", "ecmwf-s2s",
-        "vae-wind", "vae-mass", "vae-thermal", "vae-hydro", "vae-precip",
+        "vae-wind", "vae-mass", "vae-thermal", "vae-hydro", "vae-precip", "vae-target",
         "simcast-s2s",
     ],
     dataset: Literal["cesm2", "era5"],
@@ -34,6 +34,8 @@ def main(
         model_config = VAEConfig(context_group="hydro")
     elif model.lower() == "vae-precip":
         model_config = VAEConfig(context_group="precip")
+    elif model.lower() == "vae-target":
+        model_config = VAEConfig(context_group="target")
     elif model.lower() == "simcast-s2s":
         model_config = DiffusionConfig()
     else:
@@ -42,11 +44,14 @@ def main(
     metadata = MetaData(dataset_name=dataset, split="test")
     dataset_dir = model_config.target_path / dataset
     if model.startswith("vae-"):
-        source = dataset_dir / "daily" / "tensors"
+        resolution = "weekly" if model == "vae-target" else "daily"
+        source = dataset_dir / resolution / "tensors"
         legacy_source = dataset_dir / "tensors"
         if legacy_source.is_dir() and not any(source.glob("*.pt")):
             source = legacy_source
-        directories = [(source, dataset_dir / "daily" / "plots")]
+        directories = [(source, dataset_dir / resolution / "plots")]
+    elif model == "simcast-s2s":
+        directories = [(forecast_tensor_source(dataset_dir), dataset_dir / "weekly" / "plots")]
     else:
         directories = [
             (forecast_tensor_source(dataset_dir, resolution), dataset_dir / resolution / "plots")
@@ -80,7 +85,7 @@ if __name__ == "__main__":
         "--model",
         type=str, choices=[
             "cnn", "unet", "climatology", "ecmwf-s2s",
-            "vae-wind", "vae-mass", "vae-thermal", "vae-hydro", "vae-precip",
+            "vae-wind", "vae-mass", "vae-thermal", "vae-hydro", "vae-precip", "vae-target",
             "simcast-s2s"
         ],
         required=True,

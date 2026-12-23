@@ -11,6 +11,7 @@ import numpy as np
 matplotlib.use("Agg")
 from matplotlib import pyplot as plt
 from matplotlib.colors import CenteredNorm
+from matplotlib.collections import QuadMesh
 
 from simcast_s2s.common.configs import MetaData, parse_config_args
 from simcast_s2s.datapipeline.dataset import ERA5
@@ -58,6 +59,7 @@ def main() -> None:
     fig, axes = plt.subplots(1, 4, figsize=(17, 4), subplot_kw={"projection": projection})
     fig.subplots_adjust(left=0.02, right=0.98, top=0.76, bottom=0.23, wspace=0.07)
 
+    mesh: QuadMesh | None = None
     for ax, noise_weight in zip(axes, args.noise_levels):
         # noise_weight = sqrt(1 - alpha_bar) in the forward diffusion equation.
         noisy = np.sqrt(1 - noise_weight**2) * precipitation + noise_weight * gaussian
@@ -75,6 +77,7 @@ def main() -> None:
     fig.suptitle("Diffusion of precipitation anomalies", fontsize=19, fontweight="semibold", y=0.975)
     fig.text(0.5, 0.86, f"ERA5 weekly mean · {start:%d %b %Y} to {end:%d %b %Y}", ha="center", fontsize=11)
     colorbar_ax = fig.add_axes((0.34, 0.145, 0.32, 0.035))
+    assert mesh is not None
     fig.colorbar(
         mesh, cax=colorbar_ax, orientation="horizontal", extend="both",
         label="Standardized precipitation anomaly",

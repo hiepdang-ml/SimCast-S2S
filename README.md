@@ -42,9 +42,13 @@ python scripts/exportdata.py --dataset era5 --fresh --config configs/production.
 # Download CESM2 data.
 python -m scripts.dataapi.cesm2.download --config configs/production.yaml
 
-# One-GPU debug training and prediction.
-torchrun --standalone --nproc_per_node=1 scripts/train.py --model diffusion --dataset cesm2 --config configs/debug.yaml
-torchrun --standalone --nproc_per_node=1 scripts/predict.py --model simcast-s2s --dataset era5 --batch-size 1 --config configs/debug.yaml
+# Train the weekly target VAE and diffusion model with the debug configuration.
+torchrun --standalone --nproc_per_node=1 scripts/train.py --model vae-target --dataset cesm2 --device cuda --config configs/debug.yaml
+torchrun --standalone --nproc_per_node=1 scripts/train.py --model diffusion --dataset cesm2 --device cuda --config configs/debug.yaml
+
+# CPU training and inference are also supported.
+torchrun --standalone --nproc_per_node=1 scripts/train.py --model vae-target --dataset cesm2 --device cpu --config configs/debug.yaml
+torchrun --standalone --nproc_per_node=1 scripts/predict.py --model climatology --dataset era5 --batch-size 1 --device cpu --config configs/debug.yaml
 
 # Export ECMWF-S2S forecasts.
 python scripts/export_ecmwf.py --fromyear 2021 --toyear 2025 --config configs/production.yaml
@@ -54,7 +58,14 @@ python -m scripts.reports.fig5 --help
 python scripts/check_weekly_vae.py --help
 ```
 
-Training and prediction require the configured data, checkpoints, and CUDA hardware.
+Set `diffusion.vae_target_checkpoint` to the trained weekly target VAE checkpoint
+before diffusion training. Before SimCast-S2S prediction, set `diffusion.from_checkpoint`
+to the trained v5.2 diffusion checkpoint and run `scripts/predict.py` with
+`--model simcast-s2s`.
+
+Training and prediction require the configured data and model checkpoints. The
+`--device` option supports `auto` (the default), `cpu`, and `cuda`. CPU runs use
+Gloo for distributed training and CUDA runs use NCCL.
 The detailed report workflows live under `scripts/reports/`.
 
 ## SLURM

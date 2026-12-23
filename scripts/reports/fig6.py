@@ -9,7 +9,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.reports._samples import DATASET, ECMWF_ROOT, SIMCAST_ROOT, TARGET_ROOT, SampleKey, match_sample_keys_by_week
-from scripts.reports._daily import DailyForecastEvaluator
+from scripts.reports._weekly import WeeklyForecastEvaluator
 from scripts.reports.helpers import forecast_tensor_source
 
 import matplotlib.pyplot as plt
@@ -33,7 +33,7 @@ MODEL_SPECS: list[tuple[str, Any, Any]] = [
 CorrelationValues = dict[str, dict[str, list[torch.Tensor]]]
 
 
-class SpatialAutocorrelationFigureBuilder(DailyForecastEvaluator):
+class SpatialAutocorrelationFigureBuilder(WeeklyForecastEvaluator):
 
     CACHE_VERSION: int = 1
     FORECAST_MODEL_SPECS: list[tuple[str, Path, Any, Any]] = FORECAST_MODEL_SPECS
@@ -65,7 +65,7 @@ class SpatialAutocorrelationFigureBuilder(DailyForecastEvaluator):
         self.max_shift: int = max_shift
         self.output_path: Path = self.target_dir.joinpath("fig6.png")
         self.cache_path: Path = self.target_dir / "tmp_fig6" / (
-            f"fig6_daily_autocorrelation_{self.dataset}_{self.output_name}_maxshift{self.max_shift:02d}.pt"
+            f"fig6_weekly_autocorrelation_{self.dataset}_{self.output_name}_maxshift{self.max_shift:02d}.pt"
         )
 
     @staticmethod
@@ -100,14 +100,14 @@ class SpatialAutocorrelationFigureBuilder(DailyForecastEvaluator):
     def _cache_metadata(self) -> dict[str, Any]:
         sources: dict[str, tuple[str, int]] = {}
         for model_name, root, _, _ in self.FORECAST_MODEL_SPECS:
-            tensor_dir = forecast_tensor_source(root / self.dataset, resolution="daily")
+            tensor_dir = forecast_tensor_source(root / self.dataset, resolution="weekly")
             sources[model_name] = (str(tensor_dir.resolve()), tensor_dir.stat().st_mtime_ns)
         return {
             "version": self.CACHE_VERSION,
             "dataset": self.dataset,
             "output_name": self.output_name,
             "forecast_weeks": sorted(self.LEAD_WEEKS),
-            "resolution": "daily",
+            "resolution": "weekly",
             "max_shift": self.max_shift,
             "directions": sorted(direction for direction, _ in self.DIRECTIONS),
             "sources": sources,
@@ -144,7 +144,7 @@ class SpatialAutocorrelationFigureBuilder(DailyForecastEvaluator):
             except (AttributeError, EOFError, KeyError, OSError, RuntimeError, TypeError, UnpicklingError, ValueError) as exc:
                 print(f"[fig6] Ignoring invalid cache {self.cache_path}: {exc}")
             else:
-                print(f"[fig6] Reusing daily autocorrelation cache: {self.cache_path}")
+                print(f"[fig6] Reusing weekly autocorrelation cache: {self.cache_path}")
                 return correlations
 
         correlations = self._compute_correlations()
@@ -156,7 +156,7 @@ class SpatialAutocorrelationFigureBuilder(DailyForecastEvaluator):
             temp_path.replace(self.cache_path)
         finally:
             temp_path.unlink(missing_ok=True)
-        print(f"[fig6] Saved daily autocorrelation cache: {self.cache_path}")
+        print(f"[fig6] Saved weekly autocorrelation cache: {self.cache_path}")
         return correlations
 
     def _compute_correlations(self) -> dict[int, CorrelationValues]:
@@ -168,11 +168,7 @@ class SpatialAutocorrelationFigureBuilder(DailyForecastEvaluator):
             model_name: self._weekly_samples(index, require_complete=model_name == "SimCast-S2S")
             for model_name, index in indices.items()
         }
-        pairs = match_sample_keys_by_week(*(
-            {week: {key: sample.initialization for key, sample in samples.items()}
-             for week, samples in weekly_indices[model_name].items()}
-            for model_name in ("SimCast-S2S", "ECMWF-S2S")
-        ))
+        pairs = match_sample_keys_by_week(weekly_indices["SimCast-S2S"], weekly_indices["ECMWF-S2S"])
 
         correlations: dict[int, CorrelationValues] = {}
         for week in self.LEAD_WEEKS:
@@ -183,14 +179,11 @@ class SpatialAutocorrelationFigureBuilder(DailyForecastEvaluator):
             observed_keys: set[SampleKey] = set()
             for simcast_key, ecmwf_key in tqdm(pairs[week], desc=f"[fig6] Week {week}", unit="pair"):
                 for model_name, key in (("SimCast-S2S", simcast_key), ("ECMWF-S2S", ecmwf_key)):
-                    sample = weekly_indices[model_name][week][key]
-                    for day, daily_key in zip(self._lead_days(week), sample.daily_keys):
-                        predictions, groundtruth = self._load_indexed_sample(day, daily_key, indices[model_name][day][daily_key])
-                        # Each ensemble member and each observed daily map contributes a correlation.
-                        self._append_correlations(predictions, values[model_name])
-                        if model_name == "SimCast-S2S" and daily_key not in observed_keys:
-                            self._append_correlations(groundtruth.unsqueeze(0), values["Reanalysis"])
-                            observed_keys.add(daily_key)
+                    predictions, groundtruth = self._load_indexed_sample(week, key, indices[model_name][week][key])
+                    self._append_correlations(predictions, values[model_name])
+                    if model_name == "SimCast-S2S" and key not in observed_keys:
+                        self._append_correlations(groundtruth.unsqueeze(0), values["Reanalysis"])
+                        observed_keys.add(key)
             correlations[week] = {
                 model_name: {
                     direction: [torch.tensor(lag, dtype=torch.float32) for lag in lags]
@@ -278,7 +271,7 @@ def main(max_shift: int, *, reuse_cache: bool = True) -> None:
 if __name__ == "__main__":
     parser = ArgumentParser()
     parser.add_argument("--max-shift", type=int, default=8, required=False)
-    parser.add_argument("--refresh-cache", action="store_true", help="Recompute the daily autocorrelations and replace the cache.")
+    parser.add_argument("--refresh-cache", action="store_true", help="Recompute the weekly autocorrelations and replace the cache.")
     args: Namespace = parse_config_args(parser)
     main(max_shift=args.max_shift, reuse_cache=not args.refresh_cache)
 

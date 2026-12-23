@@ -144,6 +144,19 @@ class _DayOfYearEmbedding(nn.Module):
         return self.projection(features.to(self.projection.weight.dtype))
 
 
+class _RelativeDayEmbedding(_SinusoidEmbedding):
+
+    @staticmethod
+    def history_days(days: torch.Tensor) -> torch.Tensor:
+        """History offsets ending at day zero on the 365-day calendar."""
+        return -(days[..., -1:] - days).remainder(365)
+
+    @staticmethod
+    def target_days(days: torch.Tensor, last_history_day: torch.Tensor) -> torch.Tensor:
+        """Forecast lead in elapsed days, including the gap after the history."""
+        return (days - last_history_day).remainder(365)
+
+
 class _GridPadding(nn.Sequential):
     """Wrap longitude and reflect latitude when padding a convolutional grid."""
 
@@ -385,13 +398,13 @@ class _ConditionBias(nn.Module):
 
 
 class _LeadConditioning(nn.Module):
-    """Read weather history on the bottleneck grid using one query per forecast day."""
+    """Read daily weather history using one query per forecast week."""
 
     def __init__(self, condition_dim: int, down_dim: int, mid_dim: int) -> None:
         super().__init__()
         embedding_dim: int = 32
         self.day_embedding = _DayOfYearEmbedding(embedding_dim)
-        self.lead_embedding = _SinusoidEmbedding(embedding_dim)
+        self.lead_embedding = _RelativeDayEmbedding(embedding_dim)
         self.history_projection: nn.Linear = nn.Linear(condition_dim, embedding_dim)
         self.query_projection: nn.Linear = nn.Linear(2 * embedding_dim, embedding_dim)
         self.attention: _MultiheadAttention = _MultiheadAttention(embedding_dim, n_heads=4)
@@ -409,10 +422,12 @@ class _LeadConditioning(nn.Module):
         target_length: int = target_days.shape[1]
         history: torch.Tensor = condition.permute(0, 3, 4, 1, 2).reshape(batch, H * W, history_length, -1)
         values: torch.Tensor = self.history_projection(history)
-        keys: torch.Tensor = values + self.day_embedding(condition_days)[:, None]
+        history_offsets: torch.Tensor = self.lead_embedding.history_days(condition_days)
+        history_embedding: torch.Tensor = self.day_embedding(condition_days) + self.lead_embedding(history_offsets).to(values.dtype)
+        keys: torch.Tensor = values + history_embedding[:, None]
 
-        leads: torch.Tensor = torch.arange(1, target_length + 1, device=target_days.device)
-        lead_embedding: torch.Tensor = self.lead_embedding(leads.expand_as(target_days))
+        leads: torch.Tensor = self.lead_embedding.target_days(target_days, condition_days[:, -1:])
+        lead_embedding: torch.Tensor = self.lead_embedding(leads).to(values.dtype)
         queries: torch.Tensor = self.query_projection(
             torch.cat([lead_embedding, self.day_embedding(target_days)], dim=-1)
         )
@@ -671,8 +686,8 @@ class _Transformer(nn.Module):
             q_dim=q_dim, model_dim=model_dim, n_heads=n_heads,
             feedforward_dim=feedforward_dim, n_layers=n_decoder_layers,
         )
-        self.kv_pos_embedding = nn.Parameter(torch.randn(1, maxlength, kv_dim) * 0.02)
-        self.q_pos_embedding = nn.Parameter(torch.randn(1, maxlength, q_dim) * 0.02)
+        self.kv_pos_embedding = _RelativeDayEmbedding(embedding_dim=kv_dim)
+        self.q_pos_embedding = _RelativeDayEmbedding(embedding_dim=q_dim)
         self.kv_day_embedding = _DayOfYearEmbedding(embedding_dim=kv_dim)
         self.q_day_embedding = _DayOfYearEmbedding(embedding_dim=q_dim)
 
@@ -681,16 +696,20 @@ class _Transformer(nn.Module):
         assert src_D == self.kv_dim
         assert src_days.shape == (src_N, src_L)
         assert src_L <= self.maxlength
-        src = src + self.kv_pos_embedding[:, :src_L, :] + self.kv_day_embedding(src_days)
+        relative_days: torch.Tensor = self.kv_pos_embedding.history_days(src_days)
+        src = src + self.kv_pos_embedding(relative_days).to(src.dtype) + self.kv_day_embedding(src_days)
         return self.encoder(kv=src)
 
-    def forward(self, tgt: torch.Tensor, tgt_days: torch.Tensor, memory: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, tgt: torch.Tensor, tgt_days: torch.Tensor,
+        tgt_relative_days: torch.Tensor, memory: torch.Tensor,
+    ) -> torch.Tensor:
         tgt_N, tgt_L, tgt_D = tgt.shape
         assert tgt_D == self.q_dim
-        assert tgt_days.shape == (tgt_N, tgt_L)
+        assert tgt_days.shape == tgt_relative_days.shape == (tgt_N, tgt_L)
         assert tgt_L <= self.maxlength
         assert memory.shape[0] == tgt_N
-        tgt = tgt + self.q_pos_embedding[:, :tgt_L, :] + self.q_day_embedding(tgt_days)
+        tgt = tgt + self.q_pos_embedding(tgt_relative_days).to(tgt.dtype) + self.q_day_embedding(tgt_days)
         output: torch.Tensor = self.decoder(q=tgt, kv=memory)
         assert output.shape == (tgt_N, tgt_L, tgt_D)
         return output
@@ -955,11 +974,16 @@ class _ScalingBlock(nn.Module):
         expanded_target_days = target_days[:, None, None, :].expand(
             target_N, target_H, target_W, target_T
         ).reshape(target_N * target_H * target_W, target_T)
+        target_relative_days: torch.Tensor = _RelativeDayEmbedding.target_days(target_days, condition_days[:, -1:])
+        expanded_target_relative_days: torch.Tensor = target_relative_days[:, None, None, :].expand(
+            target_N, target_H, target_W, target_T
+        ).reshape(target_N * target_H * target_W, target_T)
         if encoded_history is None:
             encoded_history = self.encode_history(condition, condition_days)
         assert encoded_history.shape == (target.shape[0], condition_L, self.transformer_model_dim)
         conditioned_target: torch.Tensor = self.transfomer(
-            tgt=target, tgt_days=expanded_target_days, memory=encoded_history,
+            tgt=target, tgt_days=expanded_target_days,
+            tgt_relative_days=expanded_target_relative_days, memory=encoded_history,
         )
         assert conditioned_target.shape == target.shape == (target_N * target_H * target_W, target_T, self.output_dim)
         output = conditioned_target

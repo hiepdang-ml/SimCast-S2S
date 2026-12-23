@@ -507,3 +507,9 @@ class VAE_Precip(_Finetunable, VAE):
     def enable_lora_conv2d(self, rank: int) -> tuple[int, int]:
         assert rank > 0
         return VAE_Precip._replace_conv2d_with_lora(module=self, rank=rank)
+
+
+class VAE_Target(VAE_Precip):
+    """Independent VAE for individual weekly precipitation anomaly maps."""
+
+    pass

@@ -6,23 +6,23 @@ from pathlib import Path
 from tqdm import tqdm
 
 import torch
+import torch.distributed as dist
 from torch.utils.data import DataLoader
-from torch.nn.parallel import DistributedDataParallel
-from torch.utils.data.distributed import DistributedSampler
 
 from simcast_s2s.datapipeline.dataset import CESM2
 from simcast_s2s.datapipeline.readers import CESM2_LandmaskReader, CESM2_CoordinatesReader
 from simcast_s2s.datapipeline.dataset import ERA5
 from simcast_s2s.datapipeline.readers import ERA5_LandmaskReader, ERA5_CoordinatesReader
 from simcast_s2s.datapipeline.preprocessing import PrecipitationMask
-from simcast_s2s.datapipeline.utils import DataBatch, SampleInfo
+from simcast_s2s.datapipeline.utils import DataBatch, SampleInfo, WeeklyAveraging
 from simcast_s2s.common.metrics import ErrorMap, MAEMap, GeographicalRsquaredMap, GeographicalMAE, GeographicalMSE
 from simcast_s2s.common.plotting import PredictionPlotter
 from simcast_s2s.common.utils import TorchDictIO, ParamCounter
 from simcast_s2s.common.configs import MetaData
+from simcast_s2s.common.distributed import DistributedRuntime
 from simcast_s2s.models.baselines import CNN, UNet, Climatology
 from simcast_s2s.models.simcasts2s import (
-    VAE, VAEEncoder, VAEDecoder, Denoiser, PreparedConditioning,
+    VAE, VAE_Target, VAEEncoder, VAEDecoder, Denoiser, PreparedConditioning,
     CosineNoiseScheduler, ReverseProcess
 )
 from .common import RequireVAEEncoders
@@ -47,29 +47,25 @@ class _AbstractPredictor(ABC):
         self.local_rank: int = local_rank
         self.H, self.W = dataset.metadata.resolution
 
-        self.device: torch.device = torch.device(f"cuda:{self.local_rank}")
+        self.device: torch.device = DistributedRuntime.device_for_rank(self.local_rank)
         self.indices_by_context_group: dict[str, list[int]] = dataset.indices_by_context_group
-        self.net: torch.nn.Module
-        if isinstance(net, Climatology):
-            self.net = net.to(self.device)
-        else:
-            self.net = DistributedDataParallel(
-                module=net.to(self.device), device_ids=[self.local_rank],
-                output_device=self.local_rank, broadcast_buffers=False,
-            )
+        # Each rank runs inference on its own samples with the same loaded model.
+        self.net: torch.nn.Module = net.to(self.device)
         if local_rank == 0:
             self.param_counter = ParamCounter(self.net)
             print(self.param_counter.summary())
 
-        self.sampler: DistributedSampler[CESM2] = DistributedSampler(dataset=dataset, shuffle=False)
+        # Partition without padding so ranks never write the same forecast twice.
+        self.sampler: range = range(dist.get_rank(), len(dataset), dist.get_world_size())
+        num_workers: int = 4 if self.device.type == "cuda" else 0
         self.dataloader: DataLoader[DataBatch] = DataLoader(
             dataset=dataset,
             batch_size=self.batch_size,
             drop_last=False,
             collate_fn=self.dataset.collate_fn,
-            prefetch_factor=2,
-            num_workers=4,
-            pin_memory=True,
+            prefetch_factor=2 if num_workers else None,
+            num_workers=num_workers,
+            pin_memory=self.device.type == "cuda",
             persistent_workers=False,
             sampler=self.sampler,
         )
@@ -105,7 +101,7 @@ class _AbstractPredictor(ABC):
     @torch.no_grad()
     def predict(self) -> None:
         self.net.eval()
-        # Each step saves per-sample results; do not retain all predictions in GPU memory.
+        # Each step saves per-sample results without retaining all predictions in device memory.
         for batch in self.dataloader:
             self._predict_step(batch=batch)
 
@@ -139,19 +135,11 @@ class _ForecastPredictor(_AbstractPredictor):
             target_path=(dataset_dir / "weekly" / "tensors").as_posix(),
             local_rank=local_rank, batch_size=batch_size,
         )
-        self.daily_torchio = TorchDictIO(dirpath=(dataset_dir / "daily" / "tensors").as_posix())
+        self.dataset_dir: Path = dataset_dir
 
-    @staticmethod
-    def _weekly_mean(daily: torch.Tensor) -> torch.Tensor:
-        # daily: (..., days, H, W, variables); preserve leading batch dimensions.
-        n_days: int
-        H: int
-        W: int
-        C: int
-        n_days, H, W, C = daily.shape[-4:]
-        if n_days <= 0 or n_days % 7 != 0:
-            raise ValueError("The number of daily frames must be positive and divisible by 7")
-        return daily.reshape(*daily.shape[:-4], n_days // 7, 7, H, W, C).mean(dim=-4)
+    @cached_property
+    def daily_torchio(self) -> TorchDictIO:
+        return TorchDictIO(dirpath=(self.dataset_dir / "daily" / "tensors").as_posix())
 
     def _save_forecast_results(
         self,
@@ -318,8 +306,8 @@ class BaselinePredictor(_ForecastPredictor):
             prediction, groundtruth, self._get_period_infos(sampleinfos, averaging_days=1),
             first_forecast_day=self.first_forecast_day,
         )
-        prediction = self._weekly_mean(prediction)
-        groundtruth = self._weekly_mean(groundtruth)
+        prediction = WeeklyAveraging.mean(prediction)
+        groundtruth = WeeklyAveraging.mean(groundtruth)
         period_infos = self._get_period_infos(sampleinfos, averaging_days=7)
         self._save_member_results(prediction, groundtruth, period_infos)
         return prediction, groundtruth
@@ -330,7 +318,10 @@ class VAEPredictor(_AbstractPredictor):
     #implement
     def _predict_step(self, batch: DataBatch) -> tuple[torch.Tensor, torch.Tensor]:
         sampleinfos, input_indices, output_indices, input_tensor, target_tensor = batch
-        x: torch.Tensor = input_tensor.to(self.device, non_blocking=True)
+        weekly: bool = isinstance(self.base_net, VAE_Target)
+        maps: torch.Tensor = WeeklyAveraging.mean(target_tensor) if weekly else input_tensor
+        x: torch.Tensor = maps.to(self.device, non_blocking=True)
+        var_names: list[str] = self.dataset.metadata.output_vars if weekly else self.dataset.metadata.input_vars
 
         batch_size: int = x.shape[0]
         assert batch_size == len(sampleinfos)
@@ -347,8 +338,13 @@ class VAEPredictor(_AbstractPredictor):
             # Plotting
             reconstructions.append(reconstructed_x)
             for sample_idx, sampleinfo in enumerate(sampleinfos):
-                on_date: str = sampleinfo.in_dates[date_idx]
-                for idx in range(len(self.dataset.metadata.input_vars)):
+                if weekly:
+                    start = date_idx * 7
+                    dates = sampleinfo.out_dates[start:start + 7]
+                    on_date = f"{dates[0]}–{dates[-1]}"
+                else:
+                    on_date = sampleinfo.in_dates[date_idx]
+                for idx in range(len(var_names)):
                     # Select by output variable
                     true_frame: torch.Tensor = true_x[sample_idx, ..., idx]
                     reconstructed_frame: torch.Tensor = reconstructed_x[sample_idx, ..., idx]
@@ -368,7 +364,7 @@ class VAEPredictor(_AbstractPredictor):
                     tropical_mae: float = tropical_mae_.item()
                     extratropical_mae: float = extratropical_mae_.item()
                     # Save results
-                    output_name: str = self.output_names[date_idx * len(self.dataset.metadata.input_vars) + idx]
+                    output_name: str = self.output_names[date_idx * len(var_names) + idx]
                     result_object: dict[str, Any] = {
                         "groundtruth": true_frame.detach().to(device="cpu", copy=True),
                         "reconstruction": reconstructed_frame.detach().to(device="cpu", copy=True),
@@ -405,6 +401,11 @@ class VAEPredictor(_AbstractPredictor):
 
     @cached_property
     def _output_names(self) -> list[str]:
+        if isinstance(self.base_net, VAE_Target):
+            metadata = self.dataset.metadata
+            first_week = metadata.n_lead_days // 7 + 1
+            weeks = range(first_week, first_week + metadata.n_output_days // 7)
+            return [f"{name}_WEEK{week}" for week, name in product(weeks, metadata.output_vars)]
         days: Iterable[int] = range(1, self.dataset.metadata.n_input_days + 1)
         var_names: list[str] = self.dataset.metadata.input_vars
         output_names: list[str] = [f"{item[1]}_DAY{item[0]}" for item in product(days, var_names)]
@@ -421,7 +422,7 @@ class SimCastS2SPredictor(RequireVAEEncoders, _ForecastPredictor):
         thermal_encoder: VAEEncoder,
         hydro_encoder: VAEEncoder,
         precip_encoder: VAEEncoder,
-        precip_decoder: VAEDecoder,
+        target_decoder: VAEDecoder,
         noise_scheduler: CosineNoiseScheduler,
         eta: float,
         dataset: CESM2 | ERA5,
@@ -461,10 +462,12 @@ class SimCastS2SPredictor(RequireVAEEncoders, _ForecastPredictor):
         self.precip_encoder: VAEEncoder = precip_encoder.to(self.device)
         self.precip_encoder.freeze_all()
         assert self.precip_encoder.is_all_frozen()
-        # Freeze precip_decoder
-        self.precip_decoder: VAEDecoder = precip_decoder.to(self.device)
-        self.precip_decoder.freeze_all()
-        assert self.precip_decoder.is_all_frozen()
+        # Freeze the independently trained weekly target decoder.
+        self.target_decoder: VAEDecoder = target_decoder.to(self.device)
+        self.target_decoder.freeze_all()
+        assert self.target_decoder.is_all_frozen()
+        if target_decoder.latent_dim != denoiser.target_dim:
+            raise ValueError("The weekly target decoder and denoiser must have the same latent dimension")
 
         if local_rank == 0:
             del self.param_counter  # inheritted from _AbstractPredictor
@@ -480,8 +483,8 @@ class SimCastS2SPredictor(RequireVAEEncoders, _ForecastPredictor):
             print(self.hydro_encoder_param_counter.summary())
             self.precip_encoder_param_counter = ParamCounter(self.precip_encoder)
             print(self.precip_encoder_param_counter.summary())
-            self.precip_decoder_param_counter = ParamCounter(self.precip_decoder)
-            print(self.precip_decoder_param_counter.summary())
+            self.target_decoder_param_counter = ParamCounter(self.target_decoder)
+            print(self.target_decoder_param_counter.summary())
 
         self.noise_scheduler: CosineNoiseScheduler = noise_scheduler
         self.eta: float = eta
@@ -495,31 +498,29 @@ class SimCastS2SPredictor(RequireVAEEncoders, _ForecastPredictor):
     def _predict_step(self, batch: DataBatch) -> tuple[torch.Tensor, torch.Tensor]:
         sampleinfos, condition_days, target_days, condition, groundtruth = batch
         condition = condition.to(device=self.device)
-        groundtruth = groundtruth.to(device=self.device)
+        groundtruth = WeeklyAveraging.mean(groundtruth).to(device=self.device)
         condition_days = condition_days.to(device=self.device)
-        target_days = target_days.to(device=self.device)
+        target_days = WeeklyAveraging.center_days(target_days).to(device=self.device)
         batch_size: int = len(sampleinfos)
 
         L: int = groundtruth.shape[1]
         assert groundtruth.shape[0] == condition.shape[0] == batch_size
-        assert L == self.n_output_days
+        assert L == self.n_output_weeks
         weekly_period_infos = self._get_period_infos(sampleinfos, averaging_days=7)
-        daily_period_infos = self._get_period_infos(sampleinfos, averaging_days=1)
         precipitation_mask = self._get_precipitation_mask(sampleinfos)
 
-        condition_latent: torch.Tensor
-        target_latent: torch.Tensor
-        condition_latent, target_latent = self.vae_encode(condition=condition, target=groundtruth)
+        condition_latent: torch.Tensor = self.encode_condition(condition)
         prepared_conditioning: PreparedConditioning = self.denoiser.prepare_conditioning(
             condition_latent, condition_days, target_days, cache_history=True,
         )
-        weekly_groundtruth = self._weekly_mean(groundtruth)
 
         weekly_member_predictions: list[torch.Tensor] = []
-        daily_member_predictions: list[torch.Tensor] = []
         for member_idx in range(self.ensemble_size):
             # Generate gaussian
-            gaussian: torch.Tensor = torch.randn_like(target_latent)
+            gaussian: torch.Tensor = torch.randn(
+                (batch_size, L, self.denoiser.target_dim, *condition_latent.shape[-2:]),
+                device=condition_latent.device, dtype=condition_latent.dtype,
+            )
             # Denoise
             target_latent_k: torch.Tensor = gaussian
             target_latent_0: torch.Tensor | None = None
@@ -530,7 +531,7 @@ class SimCastS2SPredictor(RequireVAEEncoders, _ForecastPredictor):
                 desc=f"[Ensemble member {member_idx + 1}/{self.ensemble_size}] Sampling step: ",
             ):
                 integer_step: torch.Tensor = (
-                    torch.ones((batch_size, 1), device=target_latent.device, dtype=torch.long) * k
+                    torch.ones((batch_size, 1), device=gaussian.device, dtype=torch.long) * k
                 )
                 # Backward process
                 predicted_velocity: torch.Tensor = self.net(
@@ -549,38 +550,21 @@ class SimCastS2SPredictor(RequireVAEEncoders, _ForecastPredictor):
             assert isinstance(target_latent_0, torch.Tensor)
             # At k=0 (last denoising step), target_latent_k = target_latent_0
             assert target_latent_k.isclose(target_latent_0).all()
-            # Decode daily fields in the dataset's standardized-anomaly units.
-            daily_prediction: torch.Tensor = self.precip_decoder(target_latent_0.flatten(0, 1))
-            assert daily_prediction.shape == (batch_size * L, 1, self.H, self.W, self.out_features)
-            daily_prediction = daily_prediction.reshape(batch_size, L, self.H, self.W, self.out_features)
-            daily_prediction.masked_fill_(precipitation_mask, 0.0)
+            # Decode each weekly latent directly into a weekly mean anomaly map.
+            weekly_prediction: torch.Tensor = self.target_decoder(target_latent_0.flatten(0, 1))
+            assert weekly_prediction.shape == (batch_size * L, 1, self.H, self.W, self.out_features)
+            weekly_prediction = weekly_prediction.reshape(batch_size, L, self.H, self.W, self.out_features)
+            weekly_prediction.masked_fill_(precipitation_mask, 0.0)
             self._save_member_results(
-                daily_prediction, groundtruth, daily_period_infos,
-                member_idx=member_idx, ensemble_size=self.ensemble_size,
-                first_forecast_day=self.first_forecast_day,
-            )
-            daily_member_predictions.append(daily_prediction.cpu())
-            weekly_prediction = self._weekly_mean(daily_prediction)
-            self._save_member_results(
-                weekly_prediction, weekly_groundtruth, weekly_period_infos,
+                weekly_prediction, groundtruth, weekly_period_infos,
                 member_idx=member_idx, ensemble_size=self.ensemble_size,
             )
             weekly_member_predictions.append(weekly_prediction)
 
         weekly_stack = torch.stack(weekly_member_predictions, dim=0)
         del weekly_member_predictions
-        weekly_ensemble_mean = self._save_ensemble_results(weekly_stack, weekly_groundtruth, weekly_period_infos)
-        del weekly_stack
-        # Keep daily members on the CPU and move one lead day at a time for reduction.
-        for day_offset in range(L):
-            day = slice(day_offset, day_offset + 1)
-            daily_stack = torch.stack([member[:, day] for member in daily_member_predictions])
-            self._save_ensemble_results(
-                daily_stack.to(self.device), groundtruth[:, day],
-                [infos[day] for infos in daily_period_infos],
-                first_forecast_day=self.first_forecast_day + day_offset,
-            )
-        return weekly_ensemble_mean, weekly_groundtruth
+        weekly_ensemble_mean = self._save_ensemble_results(weekly_stack, groundtruth, weekly_period_infos)
+        return weekly_ensemble_mean, groundtruth
 
     def _get_precipitation_mask(self, sampleinfos: list[SampleInfo]) -> torch.Tensor:
         masks: list[torch.Tensor] = []

@@ -1,4 +1,4 @@
-"""Mirrored PIT histograms of daily forecasts, grouped by lead week and region."""
+"""Mirrored PIT histograms of weekly forecasts, grouped by lead week and region."""
 
 from pathlib import Path
 from pickle import UnpicklingError
@@ -7,6 +7,7 @@ import tempfile
 from typing import Any, Literal
 
 import matplotlib.pyplot as plt
+from matplotlib.layout_engine import ConstrainedLayoutEngine
 import numpy as np
 import torch
 from tqdm import tqdm
@@ -15,7 +16,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from simcast_s2s.common.configs import MetaData, parse_config_args
-from scripts.reports._daily import DailyForecastEvaluator, FileIndex
+from scripts.reports._weekly import WeeklyForecastEvaluator, FileIndex
 from scripts.reports._samples import (
     DATASET, MODEL_SPECS, TARGET_ROOT, ModelSpec, EnsembleQuantileBuilder,
     SampleKey, match_sample_keys_by_week,
@@ -26,8 +27,8 @@ from scripts.reports.helpers import forecast_tensor_source
 TEMP_ROOT: Path = TARGET_ROOT / "tmp_rfig6"
 
 
-class PITSampleBuilder(DailyForecastEvaluator):
-    """Collect matched daily PIT samples and pool their values within each lead week."""
+class PITSampleBuilder(WeeklyForecastEvaluator):
+    """Collect matched weekly PIT samples and pool their values by lead week."""
 
     LEAD_WEEK_GROUPS: tuple[tuple[int, int], ...] = ((3, 4), (5, 6))
     CACHE_VERSION: int = 1
@@ -57,11 +58,11 @@ class PITSampleBuilder(DailyForecastEvaluator):
     def _cache_metadata(self, output_name: str) -> dict[str, Any]:
         sources: dict[str, tuple[str, int]] = {}
         for model in self.models:
-            directory = forecast_tensor_source(model.root / self.dataset, resolution="daily")
+            directory = forecast_tensor_source(model.root / self.dataset, resolution="weekly")
             sources[model.slug] = (str(directory.resolve()), directory.stat().st_mtime_ns)
         return {
             "version": self.CACHE_VERSION,
-            "score_resolution": "daily",
+            "score_resolution": "weekly",
             "dataset": self.dataset,
             "output_name": output_name,
             "forecast_weeks": sorted({week for group in self.LEAD_WEEK_GROUPS for week in group}),
@@ -74,21 +75,21 @@ class PITSampleBuilder(DailyForecastEvaluator):
         model: ModelSpec,
         output_name: str,
         index: FileIndex,
-        daily_by_week: dict[int, list[tuple[int, SampleKey]]],
+        keys_by_week: dict[int, list[SampleKey]],
     ) -> dict[str, Any]:
-        n_samples = sum(len(samples) for samples in daily_by_week.values())
+        n_samples = sum(len(samples) for samples in keys_by_week.values())
         quantile_maps: torch.Tensor | None = None
         selected_prefixes: list[str] = []
         sample_idx = 0
-        for week, samples in daily_by_week.items():
-            for day, key in tqdm(samples, desc=f"[rfig6] {model.label} Week {week}", unit="day"):
-                members = index[day][key]
-                predictions, groundtruth = self._load_indexed_sample(day, key, members)
+        for week, samples in keys_by_week.items():
+            for key in tqdm(samples, desc=f"[rfig6] {model.label} Week {week}", unit="case"):
+                members = index[week][key]
+                predictions, groundtruth = self._load_indexed_sample(week, key, members)
                 quantile_map = EnsembleQuantileBuilder.compute_quantile_map(groundtruth, predictions)
                 if quantile_maps is None:
                     quantile_maps = torch.empty((n_samples, *quantile_map.shape), dtype=torch.float32)
                 if quantile_map.shape != quantile_maps.shape[1:]:
-                    raise ValueError(f"Inconsistent map shape for {model.label}, day {day}, {key}")
+                    raise ValueError(f"Inconsistent map shape for {model.label}, week {week}, {key}")
                 quantile_maps[sample_idx] = quantile_map
                 selected_prefixes.append(members[0][2])
                 sample_idx += 1
@@ -104,7 +105,7 @@ class PITSampleBuilder(DailyForecastEvaluator):
         }
         weeks: dict[int, dict[str, Any]] = {}
         start = 0
-        for week, samples in daily_by_week.items():
+        for week, samples in keys_by_week.items():
             end = start + len(samples)
             weeks[week] = {
                 **model_info, "forecast_week": week, "n_samples": len(samples),
@@ -121,7 +122,7 @@ class PITSampleBuilder(DailyForecastEvaluator):
         self.temp_dir.mkdir(parents=True, exist_ok=True)
         metadata = self._cache_metadata(output_name)
         stats_paths = {
-            model.slug: self.temp_dir / f"rfig6_{model.slug}_{output_name}_matched_daily_pit.pt"
+            model.slug: self.temp_dir / f"rfig6_{model.slug}_{output_name}_matched_weekly_pit.pt"
             for model in self.models
         }
         cached: dict[str, dict[str, Any]] = {}
@@ -132,12 +133,12 @@ class PITSampleBuilder(DailyForecastEvaluator):
                     summary = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
                     if (summary["cache_metadata"] != metadata or summary["model_slug"] != model.slug
                             or set(summary["weeks"]) != set(metadata["forecast_weeks"])):
-                        raise ValueError("Daily forecast sources or PIT settings changed")
+                        raise ValueError("Weekly forecast sources or PIT settings changed")
                 except (AttributeError, EOFError, KeyError, OSError, RuntimeError, TypeError, UnpicklingError, ValueError) as exc:
                     print(f"[rfig6] Ignoring invalid PIT cache {path}: {exc}")
                 else:
                     cached[model.slug] = summary
-                    print(f"[rfig6] Reusing daily PIT summary: {path}")
+                    print(f"[rfig6] Reusing weekly PIT summary: {path}")
 
         if len(cached) != len(self.models):
             self._collect_missing(output_name, stats_paths, metadata, cached)
@@ -163,29 +164,20 @@ class PITSampleBuilder(DailyForecastEvaluator):
         ecmwf_model = next(model for model in self.models if "ecmwf" in model.slug.lower())
         weekly_indices = {slug: self._weekly_samples(index, require_complete=slug == simcast_model.slug)
                           for slug, index in indices.items()}
-        initializations = {
-            slug: {week: {key: sample.initialization for key, sample in samples.items()}
-                   for week, samples in weeks.items()}
-            for slug, weeks in weekly_indices.items()
-        }
         pairs_by_week = match_sample_keys_by_week(
-            initializations[simcast_model.slug], initializations[ecmwf_model.slug],
+            weekly_indices[simcast_model.slug], weekly_indices[ecmwf_model.slug],
         )
         keys_by_model = {
             simcast_model.slug: {week: [left for left, _ in pairs] for week, pairs in pairs_by_week.items()},
             ecmwf_model.slug: {week: [right for _, right in pairs] for week, pairs in pairs_by_week.items()},
         }
         for model in self.models:
-            daily_by_week = {
-                week: [(day, daily_key) for key in keys
-                       for day, daily_key in zip(self._lead_days(week), weekly_indices[model.slug][week][key].daily_keys)]
-                for week, keys in keys_by_model[model.slug].items()
-            }
+            keys_by_week = keys_by_model[model.slug]
             index = indices[model.slug]
-            selected_prefixes = [index[day][key][0][2] for samples in daily_by_week.values() for day, key in samples]
+            selected_prefixes = [index[week][key][0][2] for week, keys in keys_by_week.items() for key in keys]
             if model.slug in cached and cached[model.slug].get("selected_prefixes") == selected_prefixes:
                 continue
-            summary = self._collect_model(model, output_name, index, daily_by_week)
+            summary = self._collect_model(model, output_name, index, keys_by_week)
             summary["cache_metadata"] = metadata
             path = stats_paths[model.slug]
             with tempfile.NamedTemporaryFile(dir=self.temp_dir, suffix=".pt", delete=False) as tmp:
@@ -197,7 +189,7 @@ class PITSampleBuilder(DailyForecastEvaluator):
                 temp_path.unlink(missing_ok=True)
             del summary
             cached[model.slug] = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-            print(f"[rfig6] Saved {model.label} daily PIT stats to: {path}")
+            print(f"[rfig6] Saved {model.label} weekly PIT stats to: {path}")
 
     @staticmethod
     def _pit_histogram_ratio(pit_percentiles: np.ndarray, n_bins: int) -> tuple[np.ndarray, np.ndarray, float]:
@@ -236,7 +228,7 @@ class WeeklyPITFigureBuilder(PITSampleBuilder):
 
         fig, ax = plt.subplots(figsize=(10, 6), constrained_layout=True)
         layout_engine = fig.get_layout_engine()
-        if layout_engine is not None:
+        if isinstance(layout_engine, ConstrainedLayoutEngine):
             layout_engine.set(w_pad=0.02, h_pad=0.02)
         week_centers = np.arange(len(weeks)) * 10.0
         band_height = 0.8

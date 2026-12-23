@@ -10,9 +10,9 @@ from matplotlib.axes import Axes
 from matplotlib.patches import Patch
 from numpy.typing import NDArray
 
-from simcast_s2s.common.configs import MetaData, parse_config_args
+from simcast_s2s.common.configs import DatasetName, MetaData, parse_config_args
 from scripts.reports._samples import DATASET, MODEL_SPECS, TARGET_ROOT, ModelSpec
-from scripts.reports._daily import DailyForecastEvaluator, load_historical_daily_climatology
+from scripts.reports._weekly import WeeklyForecastEvaluator, load_historical_weekly_climatology
 
 
 LeadWeeks: TypeAlias = tuple[int, int]
@@ -34,7 +34,7 @@ class RegionalSkillSummary(TypedDict):
 FigureSummary: TypeAlias = dict[LeadWeeks, dict[RegionKey, RegionalSkillSummary]]
 
 
-class SeasonalSkillScoreFigureBuilder(DailyForecastEvaluator):
+class SeasonalSkillScoreFigureBuilder(WeeklyForecastEvaluator):
 
     TITLE_FONT_SIZE: int = 20
     LABEL_FONT_SIZE: int = 20
@@ -72,7 +72,7 @@ class SeasonalSkillScoreFigureBuilder(DailyForecastEvaluator):
         self.models = models
         self.target_dir = target_dir
         self.temp_dir = target_dir / "tmp_fig7f"
-        self.dataset: Literal["era5"] = dataset
+        self.dataset: DatasetName = dataset
         self.metadata = MetaData(dataset_name=dataset, split="test")
         self.target_dir.mkdir(parents=True, exist_ok=True)
 
@@ -85,8 +85,8 @@ class SeasonalSkillScoreFigureBuilder(DailyForecastEvaluator):
 
     def _load_historical_output_climatology(self, output_name: str) -> torch.Tensor:
         train_metadata = MetaData(dataset_name=self.dataset, split="train")
-        climatology = load_historical_daily_climatology(train_metadata, output_name)
-        print(f"[fig7g] {output_name} historical daily climatology samples: {climatology.shape[0]}")
+        climatology = load_historical_weekly_climatology(train_metadata, output_name)
+        print(f"[fig7g] {output_name} historical weekly climatology samples: {climatology.shape[0]}")
         return climatology
 
     @staticmethod
@@ -112,12 +112,11 @@ class SeasonalSkillScoreFigureBuilder(DailyForecastEvaluator):
         self, components: dict[str, torch.Tensor], model: str,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         groundtruths = components[f"{model}_groundtruths"]
-        within_week_variances = components[f"{model}_groundtruth_variances"]
         crps = components[f"{model}_crps"]
         reference_crps = components[f"{model}_reference_crps"]
-        daily_variance = groundtruths.var(dim=0, unbiased=False) + within_week_variances.mean(dim=0)
+        weekly_variance = groundtruths.var(dim=0, unbiased=False)
         valid_cells = (
-            (daily_variance > self.MIN_GROUNDTRUTH_VARIANCE)
+            (weekly_variance > self.MIN_GROUNDTRUTH_VARIANCE)
             & (reference_crps.mean(dim=0) > 0)
         )
         return crps, reference_crps, valid_cells
@@ -220,7 +219,7 @@ class SeasonalSkillScoreFigureBuilder(DailyForecastEvaluator):
             ]
             summaries: dict[RegionKey, dict[str, SeasonalSkillSummary]] = {region: {} for region, _ in self.REGION_SPECS}
             for model, cache_key in ((simcast_model, "simcast"), (ecmwf_model, "ecmwf")):
-                print(f"[fig7g] Weeks {weeks[0]}–{weeks[1]} {model.label}: daily scores", flush=True)
+                print(f"[fig7g] Weeks {weeks[0]}–{weeks[1]} {model.label}: weekly scores", flush=True)
                 score, reference, valid_cells = self._crps_components(components, cache_key)
                 height, width = valid_cells.shape
                 for region, _ in self.REGION_SPECS:

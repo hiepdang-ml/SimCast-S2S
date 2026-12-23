@@ -1,4 +1,4 @@
-"""Check how the fixed daily precipitation VAE reconstructs weekly means."""
+"""Check how a precipitation VAE reconstructs weekly means."""
 
 from argparse import ArgumentParser
 from pathlib import Path
@@ -9,11 +9,12 @@ from simcast_s2s.common.configs import DiffusionConfig, MetaData, parse_config_a
 from simcast_s2s.common.plotting import PredictionPlotter
 from simcast_s2s.common.utils import CheckpointLoader
 from simcast_s2s.datapipeline.dataset import CESM2, ERA5
+from simcast_s2s.datapipeline.utils import WeeklyAveraging
 from simcast_s2s.datapipeline.readers import (
     CESM2_CoordinatesReader, CESM2_LandmaskReader,
     ERA5_CoordinatesReader, ERA5_LandmaskReader,
 )
-from simcast_s2s.models.simcasts2s import VAE_Precip
+from simcast_s2s.models.simcasts2s import VAE_Precip, VAE_Target
 
 
 @torch.inference_mode()
@@ -24,7 +25,7 @@ def main() -> None:
     parser.add_argument("--samples", type=int, default=8, help="Forecast windows spread across the split")
     parser.add_argument("--plots", type=int, default=2, help="Number of first-week comparison plots")
     parser.add_argument("--output", type=Path, default=Path("weekly_vae_check"), help="Directory for PNGs")
-    parser.add_argument("--checkpoint", type=Path, help="Defaults to diffusion.vae_precip_checkpoint in the selected configuration")
+    parser.add_argument("--checkpoint", type=Path, help="Defaults to diffusion.vae_target_checkpoint in the selected configuration")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parse_config_args(parser)
     if args.samples < 1 or args.plots < 0:
@@ -42,14 +43,16 @@ def main() -> None:
         parser.error(f"No {args.split} forecasts found in {metadata.write_directory}")
     indices = torch.linspace(0, len(dataset) - 1, min(args.samples, len(dataset))).long().tolist()
 
-    checkpoint = args.checkpoint or DiffusionConfig().vae_precip_checkpoint
+    checkpoint: Path = args.checkpoint or DiffusionConfig().vae_target_checkpoint
     vae = CheckpointLoader(str(checkpoint)).load_as(VAE_Precip, scope=globals())
     if vae.n_days != 1 or vae.n_features != 1:
         parser.error("The checkpoint must encode one precipitation field at a time")
     vae.to(args.device).eval()
     print(f"Evaluating {checkpoint} on {len(indices)} {args.dataset} {args.split} forecast windows")
 
-    plotter = None
+    plotter: PredictionPlotter | None = None
+    landmask: torch.Tensor | None = None
+    coordinates: tuple[torch.Tensor, torch.Tensor] | None = None
     if args.plots:
         plotter = PredictionPlotter(str(args.output))
         if args.dataset == "cesm2":
@@ -63,7 +66,7 @@ def main() -> None:
     for sample_number, index in enumerate(indices):
         info, _, _, _, daily = dataset[index]
         # Average the exported standardized anomalies before encoding.
-        weekly = daily.unflatten(0, (n_weeks, 7)).mean(dim=1)
+        weekly: torch.Tensor = WeeklyAveraging.mean(daily)
         mu, _ = vae.encoder(weekly.unsqueeze(1).to(args.device))
         reconstruction = vae.decoder(mu)[:, 0, ..., 0].cpu()
         reference = weekly[..., 0]
@@ -75,6 +78,7 @@ def main() -> None:
         )))
 
         if plotter is not None and sample_number < args.plots:
+            assert landmask is not None and coordinates is not None
             rmse = error[0].square().mean().sqrt().item()
             plotter.plot(
                 groundtruth_frame=reference[0],

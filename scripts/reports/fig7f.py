@@ -9,7 +9,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from simcast_s2s.common.configs import MetaData, parse_config_args
-from scripts.reports._daily import DailyForecastEvaluator, load_historical_daily_climatology
+from scripts.reports._weekly import WeeklyForecastEvaluator, load_historical_weekly_climatology
 from simcast_s2s.datapipeline.readers import ERA5_CoordinatesReader, ERA5_LandmaskReader
 from matplotlib.colors import LinearSegmentedColormap
 from tqdm import tqdm
@@ -18,7 +18,7 @@ from tqdm import tqdm
 TEMP_ROOT: Path = TARGET_ROOT / "tmp_fig7f"
 
 
-class ProbabilitySkillScoreMapFigureBuilder(DailyForecastEvaluator):
+class ProbabilitySkillScoreMapFigureBuilder(WeeklyForecastEvaluator):
 
     LEAD_WEEK_GROUPS: tuple[tuple[int, int], ...] = ((3, 4), (5, 6))
     MAX_COMMON_SAMPLES: int | None = None  # for testing the plot only, must set to None for full comparison
@@ -66,8 +66,8 @@ class ProbabilitySkillScoreMapFigureBuilder(DailyForecastEvaluator):
 
     def _load_historical_output_climatology(self) -> torch.Tensor:
         train_metadata = MetaData(dataset_name=self.dataset, split="train")
-        climatology = load_historical_daily_climatology(train_metadata, train_metadata.output_vars[0])
-        print(f"[fig7f] Historical daily climatology samples: {climatology.shape[0]}")
+        climatology = load_historical_weekly_climatology(train_metadata, train_metadata.output_vars[0])
+        print(f"[fig7f] Historical weekly climatology samples: {climatology.shape[0]}")
         return climatology
 
     @classmethod
@@ -256,9 +256,9 @@ class ProbabilitySkillScoreMapFigureBuilder(DailyForecastEvaluator):
         period_label = f"Weeks {weeks[0]}-{weeks[1]}"
         indices = self._selected_component_indices(components["sample_weeks"])
         selected_weeks = components["sample_weeks"].index_select(0, indices)
-        counts = {int(week): int((selected_weeks == week).sum()) * 7 for week in torch.unique(selected_weeks)}
+        counts = {int(week): int((selected_weeks == week).sum()) for week in torch.unique(selected_weeks)}
         print(
-            f"[fig7f] {period_label}; selected daily samples={counts}; "
+            f"[fig7f] {period_label}; selected weekly samples={counts}; "
             f"bootstrap samples={self.BOOTSTRAP_SAMPLES}"
         )
 
@@ -280,13 +280,11 @@ class ProbabilitySkillScoreMapFigureBuilder(DailyForecastEvaluator):
 
         simcast_crpss = self._crpss_from_components(
             simcast_crps_values, simcast_reference_crps_values,
-            simcast_groundtruths.var(dim=0, unbiased=False)
-            + selected("simcast_groundtruth_variances").mean(dim=0),
+            simcast_groundtruths.var(dim=0, unbiased=False),
         )
         ecmwf_crpss = self._crpss_from_components(
             ecmwf_crps_values, ecmwf_reference_crps_values,
-            ecmwf_groundtruths.var(dim=0, unbiased=False)
-            + selected("ecmwf_groundtruth_variances").mean(dim=0),
+            ecmwf_groundtruths.var(dim=0, unbiased=False),
         )
         reference_means = torch.stack((
             simcast_reference_crps_values.mean(dim=0),
@@ -446,7 +444,7 @@ class ProbabilitySkillScoreMapFigureBuilder(DailyForecastEvaluator):
                     ax.annotate(
                         text=row_label,
                         xy=(-0.08, 0.5),
-                        xycoords=ax.transAxes,
+                        xycoords="axes fraction",
                         rotation=90,
                         va="center",
                         ha="center",

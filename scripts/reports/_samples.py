@@ -14,12 +14,12 @@ import torch
 from numpy.typing import NDArray
 from scipy.optimize import linear_sum_assignment
 
-from simcast_s2s.common.configs import MetaData
+from simcast_s2s.common.configs import DatasetName, MetaData
 from scripts.reports.helpers import forecast_tensor_source
 
 RESULTS_ROOT: Path = Path("/scratch/zgp2ps/s2s_results")
 TARGET_ROOT: Path = RESULTS_ROOT / "reports"
-DATASET: str = "era5"
+DATASET: DatasetName = "era5"
 
 @dataclass(frozen=True)
 class ModelSpec:
@@ -32,7 +32,7 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
     ModelSpec(
         label="SimCast-S2S",
         slug="simcast_s2s",
-        root=RESULTS_ROOT.joinpath("finetune/diffusion_v5.1_lora8/eta000_nsteps100/"),
+        root=RESULTS_ROOT.joinpath("train_cesm2/diffusion_v5.2/nsteps100/"),
         color="#3b6e8f",
     ),
     ModelSpec(

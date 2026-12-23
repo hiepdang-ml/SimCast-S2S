@@ -43,7 +43,13 @@ def parse_config_args(parser: ArgumentParser) -> Namespace:
 
 def load_config_section(section: str) -> dict[str, Any]:
     with open(get_config_path(), mode="r", encoding="utf-8") as file:
-        return yaml.safe_load(file)[section]
+        config = yaml.safe_load(file)
+    if not isinstance(config, dict):
+        raise ValueError("The configuration must contain a mapping of sections")
+    values = config[section]
+    if not isinstance(values, dict):
+        raise ValueError(f"Configuration section {section!r} must contain a mapping")
+    return values
 
 
 class BaseConfig(ABC):
@@ -354,8 +360,8 @@ class ECMWFS2SConfig:
 
 class VAEConfig(BaseConfig):
 
-    def __init__(self, context_group: Literal["wind", "mass", "thermal", "hydro", "precip"]):
-        self.context_group: Literal["wind", "mass", "thermal", "hydro", "precip"] = context_group
+    def __init__(self, context_group: Literal["wind", "mass", "thermal", "hydro", "precip", "target"]):
+        self.context_group: Literal["wind", "mass", "thermal", "hydro", "precip", "target"] = context_group
 
         self._config: dict[str, Any] = load_config_section(f"vae-{context_group}")
 
@@ -424,12 +430,12 @@ class DiffusionConfig(BaseConfig):
         self.eta: float = float(self._config["eta"])
         self.ensemble_size: int = int(self._config["ensemble_size"])
         self.learning_rate: float = float(self._config["learning_rate"])
-        self.temporal_loss_weight: float = float(self._config["temporal_loss_weight"])
         self.vae_wind_checkpoint: Path = Path(self._config["vae_wind_checkpoint"])
         self.vae_mass_checkpoint: Path = Path(self._config["vae_mass_checkpoint"])
         self.vae_thermal_checkpoint: Path = Path(self._config["vae_thermal_checkpoint"])
         self.vae_hydro_checkpoint: Path = Path(self._config["vae_hydro_checkpoint"])
         self.vae_precip_checkpoint: Path = Path(self._config["vae_precip_checkpoint"])
+        self.vae_target_checkpoint: Path = Path(self._config["vae_target_checkpoint"])
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -456,7 +462,6 @@ class DiffusionConfig(BaseConfig):
             "eta": self.eta,
             "ensemble_size": self.ensemble_size,
             "learning_rate": self.learning_rate,
-            "temporal_loss_weight": self.temporal_loss_weight,
             "train_batch_size": self.train_batch_size,
             "val_batch_size": self.val_batch_size,
             "n_epochs": self.n_epochs,
@@ -468,6 +473,7 @@ class DiffusionConfig(BaseConfig):
             "vae_thermal_checkpoint": self.vae_thermal_checkpoint.as_posix(),
             "vae_hydro_checkpoint": self.vae_hydro_checkpoint.as_posix(),
             "vae_precip_checkpoint": self.vae_precip_checkpoint.as_posix(),
+            "vae_target_checkpoint": self.vae_target_checkpoint.as_posix(),
             "from_checkpoint": self.from_checkpoint.as_posix() if self.from_checkpoint else None,
             "saved_checkpoint_directory": self.saved_checkpoint_directory.as_posix(),
             "target_path": self.target_path.as_posix(),

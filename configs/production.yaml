@@ -362,10 +362,32 @@ vae-precip:
 
 
 
+vae-target:
+
+  latent_dim: 32
+  hidden_dim: 128
+  n_scaling_blocks: 3
+  n_convstack_layers: 8
+  n_convhead_layers: 4
+
+  lambda: 0.9
+  learning_rate: 1e-4
+  train_batch_size: 32
+  val_batch_size: 32
+  n_epochs: 1000
+  patience: 5
+  tolerance: 0.
+  save_frequency: 1
+
+  from_checkpoint: null
+  saved_checkpoint_directory: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_target_v5.2/"
+  target_path: "/scratch/zgp2ps/s2s_results/train_cesm2/vae_target_v5.2/"
+
+
 diffusion:
 
-  target_dim: 32  # fixed, vae-precip.latent_dim
-  condition_dim: 224  # fixed, 2 * sum of all VAE latent dimensions (mu + std)
+  target_dim: 32  # vae-target.latent_dim
+  condition_dim: 224  # 2 * sum of the five daily input VAE latent dimensions (mu + std)
   # Denoiser configurations
   down_out_dims: [128, 256]
   mid_out_dims: [256, 256]
@@ -381,7 +403,7 @@ diffusion:
   n_transformer_decoder_layers_per_mid_block: [2, 2]
   transformer_feedforward_dim: 1024
   n_attention_heads: 4
-  transformer_maxlength: 84   # must be >= max(dataset.n_input_days, dataset.n_output_days)
+  transformer_maxlength: 84   # must be >= max(dataset.n_input_days, dataset.n_output_days / 7)
   # Scheduler configs
   train_steps: 1000
   cosine_offset: 0.008  # standard, should not change
@@ -391,7 +413,6 @@ diffusion:
   ensemble_size: 100
   # Training
   learning_rate: 1e-5
-  temporal_loss_weight: 0.
   train_batch_size: 8
   val_batch_size: 8
   n_epochs: 1000
@@ -399,27 +420,16 @@ diffusion:
   tolerance: 0.
   save_frequency: 1
 
-#   # Train CESM2
-#   vae_wind_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_wind_16times/vaewind21.pt"
-#   vae_mass_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_mass_16times/vaemass24.pt"
-#   vae_thermal_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_thermal_16times/vaethermal4.pt"
-#   vae_hydro_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_hydro_16times/vaehydro21.pt"
-#   # vae_precip_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_precip_4times/vaeprecip36.pt"
-#   vae_precip_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_precip_2times/vaeprecip15.pt"
-# 
-#   # from_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/diffusion_v5/diffusion20.pt"
-#   from_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/diffusion_v5.1/diffusion15.pt"
-#   saved_checkpoint_directory: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/diffusion_v5.1/"
-#   target_path: "/scratch/zgp2ps/s2s_results/train_cesm2/diffusion_v5.1/nsteps100/"
-
-  # Finetune
+  # Daily input encoders
   vae_wind_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_wind_16times/vaewind21.pt"
   vae_mass_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_mass_16times/vaemass24.pt"
   vae_thermal_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_thermal_16times/vaethermal4.pt"
   vae_hydro_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_hydro_16times/vaehydro21.pt"
   vae_precip_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_precip_2times/vaeprecip15.pt"
 
-  # from_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/diffusion_v5.1/diffusion15.pt"
-  from_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/finetune/diffusion_v5.1_lora8/diffusion22.pt"
-  saved_checkpoint_directory: "/scratch/zgp2ps/s2s_checkpoints/finetune/diffusion_v5.1_lora8/"
-  target_path: "/scratch/zgp2ps/s2s_results/finetune/diffusion_v5.1_lora8/eta000_nsteps100/"
+  # Select the trained weekly target VAE before diffusion training.
+  vae_target_checkpoint: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/vae_target_v5.2/vaetarget1.pt"
+
+  from_checkpoint: null  # set to a v5.2 checkpoint for prediction or continued training
+  saved_checkpoint_directory: "/scratch/zgp2ps/s2s_checkpoints/train_cesm2/diffusion_v5.2/"
+  target_path: "/scratch/zgp2ps/s2s_results/train_cesm2/diffusion_v5.2/nsteps100/"

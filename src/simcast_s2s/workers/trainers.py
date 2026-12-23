@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import Any, cast
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -10,13 +10,14 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data.distributed import DistributedSampler
 
 from tqdm import tqdm
-from simcast_s2s.datapipeline.utils import DataBatch
+from simcast_s2s.datapipeline.utils import DataBatch, WeeklyAveraging
 from simcast_s2s.datapipeline.dataset import CESM2, ERA5
 from simcast_s2s.common.utils import Accumulator, EarlyStopping, Timer, Logger, CheckpointSaver, ParamCounter
 from simcast_s2s.common.losses import VAELoss, DiffusionLoss
+from simcast_s2s.common.distributed import DistributedRuntime
 from simcast_s2s.models.baselines import CNN, UNet
 from simcast_s2s.models.simcasts2s import (
-    VAE, VAEEncoder, Denoiser, CosineNoiseScheduler, ForwardProcess,
+    VAE, VAE_Target, VAEEncoder, Denoiser, CosineNoiseScheduler, ForwardProcess,
 )
 from .common import RequireVAEEncoders
 
@@ -38,11 +39,8 @@ class _AbstractTrainer(ABC):
         self.val_batch_size: int = val_batch_size
 
         self.local_rank: int = local_rank
-        self.device = torch.device(f"cuda:{local_rank}")
-        self.net: DistributedDataParallel = DistributedDataParallel(
-            module=net.to(self.device), device_ids=[self.local_rank],
-            output_device=self.local_rank, broadcast_buffers=False,
-        )
+        self.device: torch.device = DistributedRuntime.device_for_rank(local_rank)
+        self.net: DistributedDataParallel = DistributedRuntime.wrap_model(net, self.device)
         if local_rank == 0:
             self.param_counter = ParamCounter(self.net)
             print(self.param_counter.summary())
@@ -51,13 +49,14 @@ class _AbstractTrainer(ABC):
         self.val_sampler: DistributedSampler = DistributedSampler(dataset=val_dataset, shuffle=False, drop_last=False)
 
         # Dataloaders
+        num_workers: int = 4 if self.device.type == "cuda" else 0
         self.train_dataloader = DataLoader(
             dataset=train_dataset,
             batch_size=train_batch_size,
             collate_fn=CESM2.collate_fn,
-            prefetch_factor=2,
-            num_workers=4,
-            pin_memory=True,
+            prefetch_factor=2 if num_workers else None,
+            num_workers=num_workers,
+            pin_memory=self.device.type == "cuda",
             persistent_workers=False,
             sampler=self.train_sampler,
         )
@@ -66,9 +65,9 @@ class _AbstractTrainer(ABC):
             batch_size=val_batch_size,
             shuffle=False,
             collate_fn=CESM2.collate_fn,
-            prefetch_factor=2,
-            num_workers=4,
-            pin_memory=True,
+            prefetch_factor=2 if num_workers else None,
+            num_workers=num_workers,
+            pin_memory=self.device.type == "cuda",
             persistent_workers=False,
             sampler=self.val_sampler,
         )
@@ -145,7 +144,7 @@ class _AbstractTrainer(ABC):
         """
         Baseline models only need to output: mae
         VAE models output: kl_divergence, reconstruction_loss, negative_elbo, reconstruction_mae
-        Diffusion models output: velocity_loss, velocity_mae, temporal_loss
+        Diffusion models output velocity loss and velocity MAE.
         """
         pass
 
@@ -190,7 +189,7 @@ class BaselineTrainer(_AbstractTrainer):
             raise ValueError("Validation dataloader must contain at least one batch")
 
         mae: torch.Tensor = val_metrics["batch_mae"] / n
-        dist.all_reduce(tensor=mae, op=dist.ReduceOp.AVG)
+        DistributedRuntime.average(mae)
         return {"mae": mae.item(), "watched_metric": mae.item()}
 
     #implement
@@ -237,6 +236,7 @@ class VAETrainer(_AbstractTrainer):
             local_rank=local_rank,
         )
         self.lambda_: float = lambda_
+        self.reconstruct_weekly_target: bool = isinstance(net, VAE_Target)
         self.loss_function: nn.Module = VAELoss(lambda_=self.lambda_)
 
     #implement
@@ -282,7 +282,7 @@ class VAETrainer(_AbstractTrainer):
             negative_elbo,
             reconstruction_mae,
         ):
-            dist.all_reduce(tensor=metric, op=dist.ReduceOp.AVG)
+            DistributedRuntime.average(metric)
 
         posterior_count = val_metrics["posterior_count"]
         mu_channel_sum = val_metrics["mu_channel_sum"]
@@ -346,11 +346,14 @@ class VAETrainer(_AbstractTrainer):
             "watched_metric": reconstruction_mae.item(),
         }
 
+    def _reconstruction_input(self, batch: DataBatch) -> torch.Tensor:
+        _, _, _, daily_input, daily_target = batch
+        maps: torch.Tensor = WeeklyAveraging.mean(daily_target) if self.reconstruct_weekly_target else daily_input
+        return maps.to(self.device, non_blocking=True)
+
     #implement
     def _train_step(self, batch: DataBatch) -> None:
-        sampleinfos, input_yearday_indices, output_yearday_indices, input_tensor, target_tensor = batch
-        batch_size, n_days, H, W, n_features = input_tensor.shape
-        x: torch.Tensor = input_tensor.to(self.device, non_blocking=True)
+        x = self._reconstruction_input(batch)
 
         for day in range(x.shape[1]):
             # Forward pass
@@ -366,8 +369,7 @@ class VAETrainer(_AbstractTrainer):
 
     #implement
     def _eval_step(self, batch: DataBatch) -> tuple[torch.Tensor, ...]:
-        _, _, _, input_tensor, _ = batch
-        x = input_tensor.to(self.device, non_blocking=True)
+        x = self._reconstruction_input(batch)
 
         reconstruction_loss_sum = torch.zeros((), device=x.device, dtype=x.dtype)
         kl_divergence_sum = torch.zeros((), device=x.device, dtype=x.dtype)
@@ -456,12 +458,11 @@ class DiffusionTrainer(RequireVAEEncoders, _AbstractTrainer):
         denoiser: Denoiser,
         wind_encoder: VAEEncoder, mass_encoder: VAEEncoder,
         thermal_encoder: VAEEncoder, hydro_encoder: VAEEncoder,
-        precip_encoder: VAEEncoder,
+        precip_encoder: VAEEncoder, target_encoder: VAEEncoder,
         noise_scheduler: CosineNoiseScheduler, lr: float,
         train_dataset: CESM2 | ERA5, val_dataset: CESM2 | ERA5,
         train_batch_size: int, val_batch_size: int,
         local_rank: int,
-        temporal_loss_weight: float = 0.0,
     ) -> None:
         super().__init__(
             net=denoiser, lr=lr, train_dataset=train_dataset, val_dataset=val_dataset,
@@ -470,7 +471,6 @@ class DiffusionTrainer(RequireVAEEncoders, _AbstractTrainer):
         )
         self.denoiser: Denoiser = denoiser
         self.loss_function = DiffusionLoss()
-        self.temporal_loss_weight = temporal_loss_weight
 
         # NOTE: no need to wrap VAEEncoder(s) with DDP because no backprop
         # Freeze wind_encoder
@@ -493,6 +493,10 @@ class DiffusionTrainer(RequireVAEEncoders, _AbstractTrainer):
         self.precip_encoder: VAEEncoder = precip_encoder.to(self.device)
         self.precip_encoder.freeze_all()
         assert self.precip_encoder.is_all_frozen()
+        # Freeze the independently trained weekly target encoder.
+        self.target_encoder: VAEEncoder = target_encoder.to(self.device)
+        self.target_encoder.freeze_all()
+        assert self.target_encoder.is_all_frozen()
 
         if dist.get_rank() == 0:
             del self.param_counter  # inheritted from _AbstractPredictor
@@ -508,6 +512,8 @@ class DiffusionTrainer(RequireVAEEncoders, _AbstractTrainer):
             print(self.hydro_encoder_param_counter.summary())
             self.precip_encoder_param_counter = ParamCounter(self.precip_encoder)
             print(self.precip_encoder_param_counter.summary())
+            self.target_encoder_param_counter = ParamCounter(self.target_encoder)
+            print(self.target_encoder_param_counter.summary())
 
         self.noise_scheduler: CosineNoiseScheduler = noise_scheduler.to(self.device)
         self.n_denoising_steps: int = noise_scheduler.n_steps
@@ -535,12 +541,11 @@ class DiffusionTrainer(RequireVAEEncoders, _AbstractTrainer):
         for name in (
             "velocity_loss",
             "velocity_mae",
-            "temporal_loss",
             "zero_velocity_loss",
             "zero_velocity_mae",
         ):
             value = metrics[name] / n_batches
-            dist.all_reduce(tensor=value, op=dist.ReduceOp.AVG)
+            DistributedRuntime.average(value)
             reduced_scalars[name] = value
 
         target_latent_count = metrics["target_latent_count"]
@@ -605,7 +610,6 @@ class DiffusionTrainer(RequireVAEEncoders, _AbstractTrainer):
         return {
             f"{metric_prefix}velocity_loss": velocity_loss.item(),
             f"{metric_prefix}velocity_mae": velocity_mae.item(),
-            f"{metric_prefix}temporal_loss": reduced_scalars["temporal_loss"].item(),
             f"{metric_prefix}zero_velocity_loss": zero_velocity_loss.item(),
             f"{metric_prefix}zero_velocity_mae": zero_velocity_mae.item(),
             f"{metric_prefix}velocity_loss_skill": velocity_loss_skill.item(),
@@ -632,7 +636,6 @@ class DiffusionTrainer(RequireVAEEncoders, _AbstractTrainer):
             (
                 velocity_loss,
                 velocity_mae,
-                temporal_loss,
                 zero_velocity_loss,
                 zero_velocity_mae,
                 target_latent_count,
@@ -642,7 +645,6 @@ class DiffusionTrainer(RequireVAEEncoders, _AbstractTrainer):
             val_metrics.add(
                 velocity_loss=velocity_loss,
                 velocity_mae=velocity_mae,
-                temporal_loss=temporal_loss,
                 zero_velocity_loss=zero_velocity_loss,
                 zero_velocity_mae=zero_velocity_mae,
                 target_latent_count=target_latent_count,
@@ -672,7 +674,6 @@ class DiffusionTrainer(RequireVAEEncoders, _AbstractTrainer):
         (
             velocity_loss,
             velocity_mae,
-            temporal_loss,
             zero_velocity_loss,
             zero_velocity_mae,
             target_latent_count,
@@ -684,13 +685,11 @@ class DiffusionTrainer(RequireVAEEncoders, _AbstractTrainer):
             target_days=output_yearday_indices,
         )
         # Back propagation
-        training_loss = velocity_loss + self.temporal_loss_weight * temporal_loss
-        training_loss.backward()
+        velocity_loss.backward()
         self.optimizer.step()
         self._train_metrics.add(
             velocity_loss=velocity_loss.detach(),
             velocity_mae=velocity_mae.detach(),
-            temporal_loss=temporal_loss.detach(),
             zero_velocity_loss=zero_velocity_loss.detach(),
             zero_velocity_mae=zero_velocity_mae.detach(),
             target_latent_count=target_latent_count,
@@ -722,6 +721,8 @@ class DiffusionTrainer(RequireVAEEncoders, _AbstractTrainer):
         target_days: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
         # Encode (already @torch.no_grad())
+        target = WeeklyAveraging.mean(target)
+        target_days = WeeklyAveraging.center_days(target_days)
         condition_latent, target_latent = self.vae_encode(condition=condition, target=target)
         batch_size: int = target_latent.shape[0]
 
@@ -746,15 +747,6 @@ class DiffusionTrainer(RequireVAEEncoders, _AbstractTrainer):
         velocity_loss, velocity_mae = self.loss_function(
             velocity_hat=predicted_velocity, velocity_true=true_velocity,
         )
-        temporal_loss = cast(torch.Tensor, velocity_loss).new_zeros(())
-        if self.temporal_loss_weight > 0 and target_latent.shape[1] > 1:
-            batch_size, T_out, C, H, W = target_latent.shape
-            alpha_bar = self.forward_process.compute_alpha_bar(step=integer_step)
-            velocity_change_error = (predicted_velocity - true_velocity).diff(dim=1)
-            assert velocity_change_error.shape == (batch_size, T_out - 1, C, H, W)
-            temporal_loss = ((1 - alpha_bar) * velocity_change_error.square()).mean()
-      
-        assert temporal_loss.shape == ()  # Scalar, including when the loss is disabled.
         zero_velocity_loss = true_velocity.square().mean()
         zero_velocity_mae = true_velocity.abs().mean()
 
@@ -778,7 +770,6 @@ class DiffusionTrainer(RequireVAEEncoders, _AbstractTrainer):
         return (
             velocity_loss,
             velocity_mae,
-            temporal_loss,
             zero_velocity_loss,
             zero_velocity_mae,
             target_latent_count,

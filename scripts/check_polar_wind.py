@@ -71,7 +71,7 @@ def report_issues(label: str, dates: np.ndarray, wind: torch.Tensor, threshold: 
             f"{label}: |value| > {threshold:g}{unit} on {format_ranges(dates, above)} "
             f"({above.sum()}/{len(dates)} days), peak {daily_max[peak]:.5g}{unit} on {dates[peak]}"
         )
-    nonfinite = ~finite.all(axis=1)
+    nonfinite = np.asarray(~finite.all(axis=1))
     has_nonfinite = bool(nonfinite.any())
     if has_nonfinite:
         print(f"{label}: nonfinite values on {format_ranges(dates, nonfinite)}")

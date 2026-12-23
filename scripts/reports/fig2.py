@@ -1,4 +1,4 @@
-"""Daily ACC, MAE and RMSE over the common valid precipitation domain."""
+"""Weekly ACC, MAE and RMSE over the common valid precipitation domain."""
 
 from pathlib import Path
 import re
@@ -38,7 +38,7 @@ class ForecastSkillFigureBuilder:
     BOOTSTRAP_SEED: int = 7341
     _AGGREGATE_PATTERN = re.compile(
         r"^[^_]+_(?P<output_name>[^_]+)_.+_(?P<verification_dates>\d{16})_"
-        r"day(?P<day>\d+)_ens_aggregate\.pt$"
+        r"week(?P<week>\d+)_ens_aggregate\.pt$"
     )
 
     def __init__(self, target_dir: Path) -> None:
@@ -49,36 +49,35 @@ class ForecastSkillFigureBuilder:
         self.output_name = str(MetaData(dataset_name=DATASET, split="test").output_vars[0])
 
     def _index_aggregate_samples(self, root: Path, dataset: str) -> dict[int, dict[SampleKey, Path]]:
-        tensor_dir = forecast_tensor_source(root / dataset, resolution="daily")
+        tensor_dir = forecast_tensor_source(root / dataset, resolution="weekly")
         if not tensor_dir.exists():
             raise FileNotFoundError(f"Missing tensor directory: {tensor_dir}")
         samples: dict[int, dict[SampleKey, Path]] = {}
         for path in tensor_dir.glob("*_ens_aggregate.pt"):
             match = self._AGGREGATE_PATTERN.match(path.name)
             if match is None:
-                raise ValueError(f"Cannot parse daily aggregate filename: {path}")
+                raise ValueError(f"Cannot parse weekly aggregate filename: {path}")
             if match.group("output_name") != self.output_name:
                 continue
-            day = int(match.group("day"))
+            week = int(match.group("week"))
             dates = match.group("verification_dates")
-            if dates[:8] != dates[8:]:
-                raise ValueError(f"Daily forecast must verify on a single date: {path}")
-            verification = f"{dates[:4]}/{dates[4:6]}/{dates[6:8]}"
-            key: SampleKey = (self.output_name, verification, verification)
-            daily = samples.setdefault(day, {})
-            if key in daily:
-                raise ValueError(f"Duplicate sample {key} for lead day {day} under {root}")
-            daily[key] = path
+            start = f"{dates[:4]}/{dates[4:6]}/{dates[6:8]}"
+            end = f"{dates[8:12]}/{dates[12:14]}/{dates[14:16]}"
+            key: SampleKey = (self.output_name, start, end)
+            weekly = samples.setdefault(week, {})
+            if key in weekly:
+                raise ValueError(f"Duplicate sample {key} for lead week {week} under {root}")
+            weekly[key] = path
         if not samples:
-            raise FileNotFoundError(f"No daily aggregate samples found for {self.output_name} in: {tensor_dir}")
+            raise FileNotFoundError(f"No weekly aggregate samples found for {self.output_name} in: {tensor_dir}")
         return samples
 
     @staticmethod
-    def _load_aggregate_sample(path: Path, day: int, key: SampleKey) -> tuple[torch.Tensor, torch.Tensor]:
+    def _load_aggregate_sample(path: Path, week: int, key: SampleKey) -> tuple[torch.Tensor, torch.Tensor]:
         payload = torch.load(path, map_location="cpu", weights_only=True)
-        if (payload.get("forecast_day", day) != day or sample_key(payload) != key
-                or payload.get("averaging_days", 1) != 1):
-            raise ValueError(f"Payload metadata disagrees with daily filename: {path}")
+        if (payload.get("forecast_week") != week or sample_key(payload) != key
+                or payload.get("averaging_days") != 7):
+            raise ValueError(f"Payload metadata disagrees with weekly filename: {path}")
         prediction = torch.as_tensor(payload["ensemble_mean"], dtype=torch.float32)
         groundtruth = torch.as_tensor(payload["groundtruth"], dtype=torch.float32)
         if prediction.ndim != 2 or groundtruth.shape != prediction.shape:
@@ -86,16 +85,16 @@ class ForecastSkillFigureBuilder:
         return prediction, groundtruth
 
     @staticmethod
-    def _evaluation_mask(daily_maps: dict[str, tuple[torch.Tensor, torch.Tensor]]) -> torch.Tensor:
-        """Apply the CRPSS variance cutoff to the matched cases of this lead day."""
+    def _evaluation_mask(weekly_maps: dict[str, tuple[torch.Tensor, torch.Tensor]]) -> torch.Tensor:
+        """Apply the CRPSS variance cutoff to the matched cases of this lead week."""
         threshold = ProbabilitySkillScoreMapFigureBuilder.MIN_GROUNDTRUTH_VARIANCE
         common_valid: torch.Tensor | None = None
-        for predictions, groundtruths in daily_maps.values():
+        for predictions, groundtruths in weekly_maps.values():
             variance = groundtruths.var(dim=0, unbiased=False)
             valid = torch.isfinite(variance) & (variance > threshold) & torch.isfinite(predictions).all(dim=0)
             common_valid = valid if common_valid is None else common_valid & valid
         if common_valid is None or not common_valid.any():
-            raise ValueError("No common valid grid cells for this lead day")
+            raise ValueError("No common valid grid cells for this lead week")
         return common_valid
 
     @staticmethod
@@ -169,41 +168,41 @@ class ForecastSkillFigureBuilder:
             model_name: self._index_aggregate_samples(root, dataset)
             for model_name, root, dataset, _ in self.MODEL_SPECS
         }
-        pairs_by_day = match_sample_keys_by_week(*(
-            {day: {key: forecast_initialization(path.stem.removesuffix("_ens_aggregate"))
-                   for key, path in samples.items()} for day, samples in indices[model_name].items()}
+        pairs_by_week = match_sample_keys_by_week(*(
+            {week: {key: forecast_initialization(path.stem.removesuffix("_ens_aggregate"))
+                   for key, path in samples.items()} for week, samples in indices[model_name].items()}
             for model_name in ("SimCast-S2S", "ECMWF-S2S")
         ))
 
         values: dict[int, dict[str, dict[str, float]]] = {}
         significant: dict[tuple[int, str, str], bool] = {}
-        for day, pairs in pairs_by_day.items():
-            daily_maps: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        for week, pairs in pairs_by_week.items():
+            weekly_maps: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
             for model_name, model_keys in (
                 ("SimCast-S2S", [left for left, _ in pairs]),
                 ("ECMWF-S2S", [right for _, right in pairs]),
             ):
-                samples = [self._load_aggregate_sample(indices[model_name][day][key], day, key) for key in model_keys]
-                daily_maps[model_name] = (
+                samples = [self._load_aggregate_sample(indices[model_name][week][key], week, key) for key in model_keys]
+                weekly_maps[model_name] = (
                     torch.stack([prediction for prediction, _ in samples]),
                     torch.stack([groundtruth for _, groundtruth in samples]),
                 )
                 del samples
 
-            valid_mask = self._evaluation_mask(daily_maps)
-            print(f"[fig2] Day {day}: {int(valid_mask.sum())}/{valid_mask.numel()} common valid cells", flush=True)
+            valid_mask = self._evaluation_mask(weekly_maps)
+            print(f"[fig2] Week {week}: {int(valid_mask.sum())}/{valid_mask.numel()} common valid cells", flush=True)
             scores_by_model: dict[str, dict[str, torch.Tensor]] = {}
-            values[day] = {}
-            for model_name, (predictions, groundtruths) in daily_maps.items():
+            values[week] = {}
+            for model_name, (predictions, groundtruths) in weekly_maps.items():
                 scores = self._sample_scores(predictions, groundtruths, valid_mask)
                 scores_by_model[model_name] = scores
                 model_values = {key: float(torch.nanmean(score).item()) for key, score in scores.items()}
-                values[day][model_name] = model_values
+                values[week][model_name] = model_values
                 summary = ", ".join(f"{key}={value:.6f}" for key, value in model_values.items())
-                print(f"[fig2] Day {day} {model_name}: samples={predictions.shape[0]}, {summary}", flush=True)
+                print(f"[fig2] Week {week} {model_name}: samples={predictions.shape[0]}, {summary}", flush=True)
 
             for key, left in scores_by_model["SimCast-S2S"].items():
-                significant[(day, "SimCast-S2S", key)] = self._bootstrap_significant_difference(
+                significant[(week, "SimCast-S2S", key)] = self._bootstrap_significant_difference(
                     left=left, right=scores_by_model["ECMWF-S2S"][key],
                 )
         return values, significant
@@ -212,7 +211,7 @@ class ForecastSkillFigureBuilder:
         self, ax: Axes, values: dict[int, dict[str, dict[str, float]]], significant: dict[tuple[int, str, str], bool],
         metric_key: str, y_min: float | None,
     ) -> None:
-        days = sorted(values)
+        weeks = sorted(values)
         ax.set_axisbelow(True)
         for model_name, _, _, color in self.MODEL_SPECS:
             weighted_color = self.WEIGHTED_COLORS["ecmwf" if model_name == "ECMWF-S2S" else "simcast"]
@@ -220,19 +219,19 @@ class ForecastSkillFigureBuilder:
                 (metric_key, "unweighted", color, "-"),
                 (f"weighted_{metric_key}", "latitude-weighted", weighted_color, "--"),
             ):
-                scores = np.array([values[day][model_name][key] for day in days])
-                ax.plot(days, scores, color=line_color, linestyle=linestyle, linewidth=1.7,
+                scores = np.array([values[week][model_name][key] for week in weeks])
+                ax.plot(weeks, scores, color=line_color, linestyle=linestyle, linewidth=1.7,
                         marker="o", markersize=3.0, label=f"{model_name} ({weighting})")
-                mask = np.array([significant.get((day, model_name, key), False) for day in days])
+                mask = np.array([significant.get((week, model_name, key), False) for week in weeks])
                 if mask.any():
-                    ax.scatter(np.asarray(days)[mask], scores[mask], s=40, facecolors="none",
+                    ax.scatter(np.asarray(weeks)[mask], scores[mask], s=40, facecolors="none",
                                edgecolors="#222222", linewidths=0.9, zorder=4)
         if metric_key == "acc":
             ax.axhline(0.0, linestyle="--", color="0.4", linewidth=1.0)
         if y_min is not None:
             ax.set_ylim(bottom=y_min)
-        ax.set_xticks(sorted(set(days[::6]) | {days[-1]}))
-        ax.set_xlim(days[0] - 0.4, days[-1] + 0.4)
+        ax.set_xticks(weeks)
+        ax.set_xlim(weeks[0] - 0.4, weeks[-1] + 0.4)
         ax.grid(axis="y", linestyle="--", alpha=0.35, zorder=0)
         ax.tick_params(axis="both", labelsize=10)
 
@@ -242,7 +241,7 @@ class ForecastSkillFigureBuilder:
             self._plot_metric(ax, values, significant, metric_key, y_min)
             ax.set_title(f"({letter}) {metric_label}", loc="left", fontweight="bold", fontsize=12)
 
-        fig.supxlabel("Lead day", y=0.15, fontsize=12)
+        fig.supxlabel("Lead week", y=0.15, fontsize=12)
         handles, labels = axes[0].get_legend_handles_labels()
         handles.append(Line2D([0], [0], linestyle="none", marker="o", markerfacecolor="none",
                               markeredgecolor="#222222", markersize=6, label="Significant difference vs ECMWF-S2S"))

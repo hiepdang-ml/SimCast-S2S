@@ -39,3 +39,23 @@ class SampleInfo:
 
 
 DataBatch: TypeAlias = tuple[list[SampleInfo], torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+
+
+class WeeklyAveraging:
+    DAYS_PER_WEEK: int = 7
+
+    @classmethod
+    def mean(cls, daily: torch.Tensor) -> torch.Tensor:
+        """Average consecutive seven-day maps, preserving leading batch dimensions."""
+        n_days: int = daily.shape[-4]
+        if n_days <= 0 or n_days % cls.DAYS_PER_WEEK != 0:
+            raise ValueError("The number of daily maps must be positive and divisible by seven")
+        return daily.unflatten(-4, (n_days // cls.DAYS_PER_WEEK, cls.DAYS_PER_WEEK)).mean(dim=-4)
+
+    @classmethod
+    def center_days(cls, daily_days: torch.Tensor) -> torch.Tensor:
+        """Return the calendar-day index of each seven-day window's midpoint."""
+        n_days: int = daily_days.shape[-1]
+        if n_days <= 0 or n_days % cls.DAYS_PER_WEEK != 0:
+            raise ValueError("The target calendar must contain complete weeks")
+        return daily_days[..., cls.DAYS_PER_WEEK // 2::cls.DAYS_PER_WEEK]

@@ -1,15 +1,14 @@
-import os
 from typing import Literal
 import torch
-import torch.distributed as dist
 
 from simcast_s2s.datapipeline.dataset import CESM2, ERA5
 from simcast_s2s.common.utils import CheckpointLoader
+from simcast_s2s.common.distributed import DistributedRuntime
 from simcast_s2s.workers import BaselineTrainer, VAETrainer, DiffusionTrainer
 from simcast_s2s.common.configs import DatasetName, MetaData, CNNConfig, UnetConfig, VAEConfig, DiffusionConfig, parse_config_args
 from simcast_s2s.models.baselines import CNN, UNet
 from simcast_s2s.models.simcasts2s import (
-    VAE_Wind, VAE_Mass, VAE_Thermal, VAE_Hydro, VAE_Precip, VAEEncoder, Denoiser,
+    VAE_Wind, VAE_Mass, VAE_Thermal, VAE_Hydro, VAE_Precip, VAE_Target, VAEEncoder, Denoiser,
     CosineNoiseScheduler,
 )
 
@@ -17,7 +16,7 @@ from simcast_s2s.models.simcasts2s import (
 def main(
     model: Literal[
         "cnn", "unet",
-        "vae-wind", "vae-mass", "vae-thermal", "vae-hydro", "vae-precip",
+        "vae-wind", "vae-mass", "vae-thermal", "vae-hydro", "vae-precip", "vae-target",
         "diffusion",
     ],
     dataset: DatasetName,
@@ -357,39 +356,37 @@ def main(
             save_frequency=vae_config.save_frequency,
         )
 
-    elif model.lower() == "vae-precip":
-        vae_config = VAEConfig(context_group="precip")
-        assert vae_config.context_group == "precip"
-        train_metadata = MetaData(dataset_name=dataset, split="train")
-        val_metadata = MetaData(dataset_name=dataset, split="val")
+    elif model.lower() in ("vae-precip", "vae-target"):
+        weekly_target = model.lower() == "vae-target"
+        vae_config = VAEConfig(context_group="target" if weekly_target else "precip")
+        vae_type = VAE_Target if weekly_target else VAE_Precip
+        train_metadata = MetaData(dataset_name=dataset, split="train").with_var_subset("precip")
+        val_metadata = MetaData(dataset_name=dataset, split="val").with_var_subset("precip")
+        n_features = len(train_metadata.output_vars if weekly_target else train_metadata.input_vars)
         if dataset == "cesm2":
             print(f"Training {model} on {dataset}")
-            train_metadata = train_metadata.with_var_subset(context_group=vae_config.context_group)
-            val_metadata = val_metadata.with_var_subset(context_group=vae_config.context_group)
             train_dataset = CESM2(metadata=train_metadata)
             val_dataset = CESM2(metadata=val_metadata)
         else:
             print(f"Training {model} on {dataset}")
-            train_metadata = train_metadata.with_var_subset(context_group=vae_config.context_group)
-            val_metadata = val_metadata.with_var_subset(context_group=vae_config.context_group)
             train_dataset = ERA5(metadata=train_metadata)
             val_dataset = ERA5(metadata=val_metadata)
 
         if (checkpoint_path := vae_config.from_checkpoint) is not None:
-            print(f"Training VAE_Precip from {checkpoint_path}")
+            print(f"Training {vae_type.__name__} from {checkpoint_path}")
             checkpoint_loader = CheckpointLoader(checkpoint_path=str(checkpoint_path))
-            net = checkpoint_loader.load_as(VAE_Precip,
+            net = checkpoint_loader.load_as(vae_type,
                 scope=globals(),
                 is_finetuning=is_finetuning,
                 lora_rank=lora_rank,
             )
-            assert net.pixel_dim == len(train_metadata.input_vars)
+            assert type(net) is vae_type and net.n_days == 1 and net.n_features == n_features
         else:
-            print(f"Training VAE_Precip from scratch with: {vae_config.to_dict()}")
+            print(f"Training {vae_type.__name__} from scratch with: {vae_config.to_dict()}")
             assert not is_finetuning
-            net = VAE_Precip(
+            net = vae_type(
                 n_days=1,
-                n_features=len(train_metadata.input_vars),
+                n_features=n_features,
                 latent_dim=vae_config.latent_dim,
                 hidden_dim=vae_config.hidden_dim,
                 n_scaling_blocks=vae_config.n_scaling_blocks,
@@ -446,6 +443,10 @@ def main(
         print(f"Loading precip_encoder from {diffusion_config.vae_precip_checkpoint}")
         checkpoint_loader = CheckpointLoader(checkpoint_path=diffusion_config.vae_precip_checkpoint.as_posix())
         precip_encoder: VAEEncoder = checkpoint_loader.load_as(VAE_Precip, scope=globals()).encoder
+        # Weekly target encoder
+        print(f"Loading target_encoder from {diffusion_config.vae_target_checkpoint}")
+        checkpoint_loader = CheckpointLoader(checkpoint_path=diffusion_config.vae_target_checkpoint.as_posix())
+        target_encoder: VAEEncoder = checkpoint_loader.load_as(VAE_Target, scope=globals()).encoder
 
         condition_encoders = (wind_encoder, mass_encoder, thermal_encoder, hydro_encoder, precip_encoder)
         expected_condition_dim = 2 * sum(encoder.latent_dim for encoder in condition_encoders)
@@ -455,6 +456,13 @@ def main(
                 f"mu and std channels: expected {expected_condition_dim}, "
                 f"got {diffusion_config.condition_dim}"
             )
+        if diffusion_config.target_dim != target_encoder.latent_dim:
+            raise ValueError("diffusion.target_dim must equal vae-target.latent_dim")
+        if target_encoder.n_days != 1 or target_encoder.n_features != len(train_metadata.output_vars):
+            raise ValueError("vae-target must encode one weekly map of the output variables")
+        if any((encoder.expected_H, encoder.expected_W) != (target_encoder.expected_H, target_encoder.expected_W)
+               for encoder in condition_encoders):
+            raise ValueError("The input and weekly target VAEs must share the latent spatial resolution")
 
         # Denoiser
         if (checkpoint_path := diffusion_config.from_checkpoint) is not None:
@@ -477,7 +485,7 @@ def main(
             net = Denoiser(
                 target_dim=diffusion_config.target_dim,
                 condition_dim=diffusion_config.condition_dim,
-                in_H=precip_encoder.expected_H, in_W=precip_encoder.expected_W,
+                in_H=target_encoder.expected_H, in_W=target_encoder.expected_W,
                 down_out_dims=diffusion_config.down_out_dims,
                 mid_out_dims=diffusion_config.mid_out_dims,
                 up_out_dims=diffusion_config.up_out_dims,
@@ -508,7 +516,7 @@ def main(
         trainer = DiffusionTrainer(
             denoiser=net,
             wind_encoder=wind_encoder, mass_encoder=mass_encoder, thermal_encoder=thermal_encoder,
-            hydro_encoder=hydro_encoder, precip_encoder=precip_encoder,
+            hydro_encoder=hydro_encoder, precip_encoder=precip_encoder, target_encoder=target_encoder,
             noise_scheduler=noise_scheduler,
             lr=diffusion_config.learning_rate,
             train_dataset=train_dataset,
@@ -516,7 +524,6 @@ def main(
             train_batch_size=diffusion_config.train_batch_size,
             val_batch_size=diffusion_config.val_batch_size,
             local_rank=local_rank,
-            temporal_loss_weight=diffusion_config.temporal_loss_weight,
         )
         trainer.train(
             n_epochs=diffusion_config.n_epochs,
@@ -535,26 +542,11 @@ if __name__ == "__main__":
     import torch.multiprocessing as mp
     mp.set_start_method("spawn", force=True)
 
-    def setup_ddp() -> int:
-        assert "RANK" in os.environ
-        assert "WORLD_SIZE" in os.environ
-        rank: int = int(os.environ["RANK"])
-        local_rank: int = int(os.environ["LOCAL_RANK"])
-        world_size: int = int(os.environ["WORLD_SIZE"])
-        torch.cuda.set_device(device=local_rank)
-        dist.init_process_group(backend="nccl", init_method="env://", world_size=world_size, rank=rank)
-        return local_rank
-
-    def cleanup_ddp() -> None:
-        if dist.is_initialized():
-            dist.barrier()
-            dist.destroy_process_group()
-
     parser: argparse.ArgumentParser = argparse.ArgumentParser()
     parser.add_argument(
         "--model", type=str, choices=[
             "cnn", "unet",
-            "vae-wind", "vae-mass", "vae-thermal", "vae-hydro", "vae-precip", "diffusion",
+            "vae-wind", "vae-mass", "vae-thermal", "vae-hydro", "vae-precip", "vae-target", "diffusion",
         ],
         required=True,
     )
@@ -566,9 +558,13 @@ if __name__ == "__main__":
         "--finetune", action="store_true", dest="is_finetuning", required=False,
     )
     parser.add_argument("--lora-rank", dest="lora_rank", type=int, default=0, required=False)
+    parser.add_argument(
+        "--device", choices=["auto", "cpu", "cuda"], default="auto",
+        help="Training device; auto selects CUDA when available, otherwise CPU",
+    )
     args: argparse.Namespace = parse_config_args(parser)
 
-    local_rank: int = setup_ddp()
+    local_rank: int = DistributedRuntime.setup(args.device)
     try:
         main(
             model=args.model, dataset=args.dataset,
@@ -577,6 +573,6 @@ if __name__ == "__main__":
             local_rank=local_rank,
         )
     finally:
-        cleanup_ddp()
+        DistributedRuntime.cleanup()
 
 # torchrun --nproc_per_node=${SLURM_GPUS_ON_NODE} scripts/train.py --model=diffusion --dataset=era5 --finetune --lora-rank=16

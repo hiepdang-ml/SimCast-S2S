@@ -9,9 +9,10 @@ class RequireVAEEncoders:
     thermal_encoder: VAEEncoder
     hydro_encoder: VAEEncoder
     precip_encoder: VAEEncoder
+    target_encoder: VAEEncoder
 
     @torch.no_grad()
-    def vae_encode(self, condition: torch.Tensor, target: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def encode_condition(self, condition: torch.Tensor) -> torch.Tensor:
         # Encode condition
         wind_indices: list[int] = self.indices_by_context_group["wind"]
         wind_condition: torch.Tensor = condition[..., wind_indices]
@@ -45,9 +46,13 @@ class RequireVAEEncoders:
         )
         # Deterministic conditioning: all posterior means, followed by all
         # posterior standard deviations, in context-group order.
-        condition_latent = torch.cat([condition_mu, condition_std], dim=2)
+        return torch.cat([condition_mu, condition_std], dim=2)
+
+    @torch.no_grad()
+    def vae_encode(self, condition: torch.Tensor, target: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        condition_latent = self.encode_condition(condition)
         # Use the posterior mean as the clean target before adding diffusion noise.
-        target_latent, _ = self._encode(self.precip_encoder, target)
+        target_latent, _ = self._encode(self.target_encoder, target)
         return condition_latent, target_latent
 
     @staticmethod

@@ -184,8 +184,8 @@ def main(
     else:
         raise ValueError(f"Unsupported model: {model}")
     dataset_dir = target_path / dataset
-    src = forecast_tensor_source(dataset_dir, resolution="daily")
-    dst = dataset_dir / "daily" / "plots"
+    src = forecast_tensor_source(dataset_dir, resolution="weekly")
+    dst = dataset_dir / "weekly" / "plots"
 
     builder = DiffusionEnsembleFigureBuilder(
         source_dir=src,
